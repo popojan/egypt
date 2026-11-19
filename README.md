@@ -160,8 +160,11 @@ are chosen automatically:
 - **Quadratic irrationals** (`phi`, `sqrt2`, `7 sqrt 11 /`, `2 sqrt 3 * 1 +`, any rational
   arithmetic over one surd √d) stay exact, and their CF comes from the integer recurrence of
   (P + √M)/Q with no precision involved. Exact cancellation works too: `2 sqrt 2 sqrt *` is 2.
-- **Everything else** (`pi`, `e`, `gamma`, `^`, mixed surds) is evaluated as an interval with
-  outward rounding, and only the CF prefix shared by the whole interval is output.
+- **Möbius images of e**, (a·e + b)/(c·e + d) with rational coefficients (`e`, `e inv`,
+  `e 1 - e 1 + /`), feed e = [2; 1, 2, 1, 1, 4, …] through a homographic transducer whose state
+  stays bounded (Raney). `e e -` is 0 and `e 2 * e /` is 2.
+- **Everything else** (`pi`, `gamma`, `^`, mixed surds, e combined with π) is evaluated as an
+  interval with outward rounding, and only the CF prefix shared by the whole interval is output.
 
 The amount of output is given in one of two ways:
 

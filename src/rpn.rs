@@ -10,6 +10,8 @@ pub enum Enclosure {
     Exact(Rational),
     /// a + b·√d exactly, with b ≠ 0 and d > 1 not a perfect square
     Quadratic(Rational, Rational, Integer),
+    /// (a·e + b)/(c·e + d) exactly, with ad − bc ≠ 0
+    MobiusE([Rational; 4]),
     /// lo < hi; the true value lies in [lo, hi]
     Interval(Rational, Rational),
     /// nothing is known at this precision (e.g. a division by an interval containing 0)
@@ -20,6 +22,8 @@ pub enum Enclosure {
 enum Value {
     Exact(Rational),
     Quad(Rational, Rational, Integer),
+    /// (a·e + b)/(c·e + d), with ad − bc ≠ 0
+    MobE([Rational; 4]),
     Interval(Float, Float),
     Unknown,
 }
@@ -135,6 +139,79 @@ fn quad_sign(a: &Rational, b: &Rational, d: &Integer) -> Ordering {
     if sa == Ordering::Greater { a2.cmp(&b2d) } else { b2d.cmp(&a2) }
 }
 
+/// (a·e + b)/(c·e + d), or the rational it collapses to when ad = bc
+fn mobius(m: [Rational; 4]) -> Value {
+    let [a, b, c, d] = &m;
+    if Rational::from(a * d) != Rational::from(b * c) {
+        return Value::MobE(m);
+    }
+    Value::Exact(if c.is_zero() && d.is_zero() {
+        fail("division by zero".into())
+    } else if !c.is_zero() {
+        Rational::from(a / c)
+    } else {
+        Rational::from(b / d)
+    })
+}
+
+/// Exact arithmetic on Möbius images of e: with a rational, or between two linear forms
+/// (c = 0) under + and −, and their quotient; None otherwise
+fn mobius_binop(op: &str, x: &Value, y: &Value) -> Option<Value> {
+    let r = |v: &Rational| v.clone();
+    Some(match (x, y) {
+        (Value::MobE([a, b, c, d]), Value::Exact(q)) => match op {
+            "+" => mobius([Rational::from(q * c) + a, Rational::from(q * d) + b, r(c), r(d)]),
+            "-" => mobius([Rational::from(a - Rational::from(q * c)), Rational::from(b - Rational::from(q * d)), r(c), r(d)]),
+            "*" => mobius([Rational::from(q * a), Rational::from(q * b), r(c), r(d)]),
+            "/" if !q.is_zero() => mobius([r(a), r(b), Rational::from(q * c), Rational::from(q * d)]),
+            _ => return None,
+        },
+        (Value::Exact(q), Value::MobE([a, b, c, d])) => match op {
+            "+" | "*" => return mobius_binop(op, y, x),
+            "-" => mobius([Rational::from(q * c) - a, Rational::from(q * d) - b, r(c), r(d)]),
+            "/" => mobius([Rational::from(q * c), Rational::from(q * d), r(a), r(b)]),
+            _ => return None,
+        },
+        // linear forms (a·e + b)/d
+        (Value::MobE([a1, b1, c1, d1]), Value::MobE([a2, b2, c2, d2])) if c1.is_zero() && c2.is_zero() => {
+            let (p1, q1) = (Rational::from(a1 / d1), Rational::from(b1 / d1));
+            let (p2, q2) = (Rational::from(a2 / d2), Rational::from(b2 / d2));
+            let one = Rational::from(1);
+            match op {
+                "+" => mobius([p1 + p2, q1 + q2, Rational::new(), one]),
+                "-" => mobius([p1 - p2, q1 - q2, Rational::new(), one]),
+                "/" => mobius([p1, q1, p2, q2]),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Enclosure of (a·e + b)/(c·e + d): monotone in e away from its pole, so the ends suffice
+fn mobius_interval(m: &[Rational; 4], prec: u32) -> Value {
+    let one = Float::with_val(prec, 1);
+    let (lo, hi) = (dn(prec, one.exp_ref()), up(prec, one.exp_ref()));
+    let at = |x: &Float| {
+        let x = Value::Interval(x.clone(), x.clone());
+        let num = binop("+", &binop("*", &Value::Exact(m[0].clone()), &x, prec), &Value::Exact(m[1].clone()), prec);
+        let den = binop("+", &binop("*", &Value::Exact(m[2].clone()), &x, prec), &Value::Exact(m[3].clone()), prec);
+        (num, den)
+    };
+    let e = Value::Interval(lo.clone(), hi.clone());
+    let den = binop("+", &binop("*", &Value::Exact(m[2].clone()), &e, prec), &Value::Exact(m[3].clone()), prec);
+    if let Some((dl, dh)) = den.bounds(prec) {
+        if contains_zero(&dl, &dh) {
+            return Value::Unknown;
+        }
+    }
+    let ends: Vec<Value> = [lo, hi].iter().map(|x| { let (n, d) = at(x); binop("/", &n, &d, prec) }).collect();
+    match (ends[0].bounds(prec), ends[1].bounds(prec)) {
+        (Some((l1, h1)), Some((l2, h2))) => hull(vec![l1, l2], vec![h1, h2]),
+        _ => Value::Unknown,
+    }
+}
+
 /// Outward-rounded enclosure of a + b√d
 fn quad_interval(a: &Rational, b: &Rational, d: &Integer, prec: u32) -> Value {
     let fd = Float::with_val(d.significant_bits().max(1), d);
@@ -161,6 +238,7 @@ impl Value {
         match self {
             Value::Exact(r) => Some((dn(prec, r), up(prec, r))),
             Value::Quad(a, b, d) => quad_interval(a, b, d, prec).bounds(prec),
+            Value::MobE(m) => mobius_interval(m, prec).bounds(prec),
             Value::Interval(lo, hi) => Some((lo.clone(), hi.clone())),
             Value::Unknown => None,
         }
@@ -169,10 +247,10 @@ impl Value {
     fn to_integer(&self) -> Integer {
         match self {
             Value::Exact(r) => r.numer().clone(),
-            Value::Quad(..) => {
-                let (lo, hi) = self.bounds(256).unwrap();
-                Value::Interval(lo, hi).to_integer()
-            }
+            Value::Quad(..) | Value::MobE(..) => match self.bounds(256) {
+                Some((lo, hi)) => Value::Interval(lo, hi).to_integer(),
+                None => Value::Unknown.to_integer(),
+            },
             Value::Interval(lo, hi) => match (lo.to_integer(), hi.to_integer()) {
                 (Some(a), Some(b)) if a == b => a,
                 _ => fail("integer argument is not determined at this precision".into()),
@@ -202,12 +280,14 @@ fn contains_zero(lo: &Float, hi: &Float) -> bool {
 }
 
 fn binop(op: &str, a: &Value, b: &Value, prec: u32) -> Value {
-    if matches!(a, Value::Quad(..)) || matches!(b, Value::Quad(..)) {
-        if let Some(v) = quad_binop(op, a, b) {
+    let exact_irrational = |v: &Value| matches!(v, Value::Quad(..) | Value::MobE(..));
+    if exact_irrational(a) || exact_irrational(b) {
+        if let Some(v) = quad_binop(op, a, b).or_else(|| mobius_binop(op, a, b)) {
             return v;
         }
         let widen = |v: &Value| match v {
             Value::Quad(x, y, d) => quad_interval(x, y, d, prec),
+            Value::MobE(m) => mobius_interval(m, prec),
             _ => v.clone(),
         };
         return binop(op, &widen(a), &widen(b), prec);
@@ -312,13 +392,13 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
 
     for el in s.split_whitespace() {
         let el_lower = el.to_lowercase();
-        let one = Float::with_val(prec, 1);
 
         // Constants (irrational)
         if el_lower == "pi" {
             stack.push(Value::Interval(dn(prec, Constant::Pi), up(prec, Constant::Pi)));
         } else if el_lower == "e" {
-            stack.push(Value::Interval(dn(prec, one.exp_ref()), up(prec, one.exp_ref())));
+            let (z, u) = (Rational::new(), Rational::from(1));
+            stack.push(Value::MobE([u.clone(), z.clone(), z, u]));
         } else if el_lower == "phi" {
             stack.push(Value::Quad(Rational::from((1, 2)), Rational::from((1, 2)), Integer::from(5)));
         } else if el_lower == "sqrt2" {
@@ -456,6 +536,7 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
     match stack.pop().unwrap_or(Value::Exact(Rational::from(0))) {
         Value::Exact(r) => Enclosure::Exact(r),
         Value::Quad(a, b, d) => Enclosure::Quadratic(a, b, d),
+        Value::MobE(m) => Enclosure::MobiusE(m),
         Value::Unknown => Enclosure::Unknown,
         Value::Interval(lo, hi) => {
             let (lo, hi) = (lo.to_rational().unwrap(), hi.to_rational().unwrap());
@@ -465,11 +546,29 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
     }
 }
 
-/// Quadratic values as an outward-rounded interval at `precision` bits; others unchanged
+/// Exact irrationals as an outward-rounded interval at `precision` bits; others unchanged
 pub fn enclose(e: Enclosure, precision: u32) -> Enclosure {
-    let Enclosure::Quadratic(a, b, d) = &e else { return e };
-    let (lo, hi) = quad_interval(a, b, d, precision).bounds(precision).unwrap();
-    Enclosure::Interval(lo.to_rational().unwrap(), hi.to_rational().unwrap())
+    let v = match &e {
+        Enclosure::Quadratic(a, b, d) => quad_interval(a, b, d, precision),
+        Enclosure::MobiusE(m) => mobius_interval(m, precision),
+        _ => return e,
+    };
+    match v.bounds(precision) {
+        Some((lo, hi)) => Enclosure::Interval(lo.to_rational().unwrap(), hi.to_rational().unwrap()),
+        None => Enclosure::Unknown,
+    }
+}
+
+/// Sign of a Möbius image of e (never zero), from enclosures of growing precision
+fn mobius_sign(m: &[Rational; 4]) -> Ordering {
+    let mut prec = 64;
+    loop {
+        if let Some((lo, hi)) = mobius_interval(m, prec).bounds(prec) {
+            if lo > 0 { return Ordering::Greater; }
+            if hi < 0 { return Ordering::Less; }
+        }
+        prec *= 2;
+    }
 }
 
 /// |n / d| for exact or quadratic values over one surd; None when the surds differ
@@ -477,9 +576,23 @@ pub fn exact_quotient_abs(n: &Enclosure, d: &Enclosure) -> Option<Enclosure> {
     let value = |e: &Enclosure| match e {
         Enclosure::Exact(r) => Some(Value::Exact(r.clone())),
         Enclosure::Quadratic(a, b, d) => Some(Value::Quad(a.clone(), b.clone(), d.clone())),
+        Enclosure::MobiusE(m) => Some(Value::MobE(m.clone())),
         _ => None,
     };
     let (n, d) = (value(n)?, value(d)?);
+    if matches!(n, Value::MobE(..)) || matches!(d, Value::MobE(..)) {
+        return Some(match mobius_binop("/", &n, &d)? {
+            Value::Exact(r) => Enclosure::Exact(r.abs()),
+            Value::MobE([a, b, c, d]) => {
+                if mobius_sign(&[a.clone(), b.clone(), c.clone(), d.clone()]) == Ordering::Less {
+                    Enclosure::MobiusE([-a, -b, c, d])
+                } else {
+                    Enclosure::MobiusE([a, b, c, d])
+                }
+            }
+            _ => unreachable!(),
+        });
+    }
     Some(match (n, d) {
         (Value::Exact(a), Value::Exact(b)) => Enclosure::Exact(Rational::from(a / b).abs()),
         (n, d) => match quad_binop("/", &n, &d)? {

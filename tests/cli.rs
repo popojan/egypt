@@ -243,6 +243,22 @@ fn quadratic_irrationals_are_exact() {
 }
 
 #[test]
+fn mobius_images_of_e_are_exact() {
+    let rows = |args: &[&str]| -> Vec<String> { egypt(args).stdout.lines().map(String::from).collect() };
+    for x in ["e", "e inv", "1 e -", "e 1 - e 1 + /", "7 e 2 * 1 + /", "e e 3 * +"] {
+        let exact = rows(&["--raw", "-t", "60", x, "1"]);
+        let interval = rows(&["--raw", "-p", "8192", x, "1"]);
+        assert!(exact.len() >= 60 && exact[..] == interval[..exact.len()], "{}", x);
+    }
+    assert_eq!(rows(&["e 2 * e /", "1"]), ["2\t1"]);
+    assert!(rows(&["e e -", "1"]).is_empty());
+    // tanh(1/2) = [0; 2, 6, 10, ...]: the growing quotients outrun any fixed precision
+    let run = egypt(&["-s", "--raw", "-t", "3000", "-p", "65536", "e 1 - e 1 + / pi pi / *", "1"]);
+    assert_eq!(run.code, 1);
+    assert_eq!(egypt(&["-s", "--raw", "-t", "3000", "e 1 - e 1 + /", "1"]).code, 0);
+}
+
+#[test]
 fn pell_switch() {
     let run = golden("pell_13", &["13 sqrt", "1", "--pell", "-p", "64"]);
     assert!(run.stderr.contains("Fundamental solution (norm=1): p=649, q=180"), "{}", run.stderr);

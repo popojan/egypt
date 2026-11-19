@@ -1,7 +1,7 @@
 mod exact;
 mod rpn;
 
-use crate::exact::{pell_rows, QuadraticCf};
+use crate::exact::{pell_rows, MobiusCf, QuadraticCf};
 use crate::rpn::{_parse_rpn, enclose, eval_rpn, exact_quotient_abs, Enclosure};
 
 use std::io::{self, BufWriter, StdoutLock, Write};
@@ -479,7 +479,7 @@ fn abs_bounds(e: &Enclosure) -> Option<(Rational, Rational)> {
     let (lo, hi) = match e {
         Enclosure::Exact(r) => (r.clone(), r.clone()),
         Enclosure::Interval(lo, hi) => (lo.clone(), hi.clone()),
-        Enclosure::Quadratic(..) | Enclosure::Unknown => return None,
+        Enclosure::Quadratic(..) | Enclosure::MobiusE(..) | Enclosure::Unknown => return None,
     };
     Some(if lo >= 0 {
         (lo, hi)
@@ -620,6 +620,10 @@ fn resolve_input(num_str: &str, den_str: &str, args: &Args) -> Input {
             }
             Enclosure::Quadratic(a, b, d) => {
                 let cf = QuadraticCf::new(&a, &b, &d).take(2 * n.unwrap() + 1).collect();
+                return Input::Irrational(settled_from_cf(cf, Integer::new(), 0));
+            }
+            Enclosure::MobiusE(m) => {
+                let cf = MobiusCf::new(&m).take(2 * n.unwrap() + 1).collect();
                 return Input::Irrational(settled_from_cf(cf, Integer::new(), 0));
             }
             Enclosure::Interval(lo, hi) => settle(&lo, &hi, prec, n),
