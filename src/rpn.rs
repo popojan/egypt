@@ -8,6 +8,8 @@ use rug::ops::{AssignRound, Pow};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Enclosure {
     Exact(Rational),
+    /// a + b·√d exactly, with b ≠ 0 and d > 1 not a perfect square
+    Quadratic(Rational, Rational, Integer),
     /// lo < hi; the true value lies in [lo, hi]
     Interval(Rational, Rational),
     /// nothing is known at this precision (e.g. a division by an interval containing 0)
@@ -17,8 +19,128 @@ pub enum Enclosure {
 #[derive(Clone)]
 enum Value {
     Exact(Rational),
+    Quad(Rational, Rational, Integer),
     Interval(Float, Float),
     Unknown,
+}
+
+/// Strip square factors of small primes; a remaining large square factor only means two
+/// spellings of one surd are told apart by `align`, not a wrong value
+fn reduce_surd(mut d: Integer) -> (Integer, Integer) {
+    let mut s = Integer::from(1);
+    for p in (2u32..1000).filter(|n| (2..*n).take_while(|k| k * k <= *n).all(|k| n % k != 0)) {
+        let p2 = p * p;
+        while d.is_divisible_u(p2) {
+            d /= p2;
+            s *= p;
+        }
+    }
+    if d.is_perfect_square() {
+        s *= d.clone().sqrt();
+        d = Integer::from(1);
+    }
+    (s, d)
+}
+
+/// √r for a rational r ≥ 0, exact when r is a square or a quadratic surd
+fn sqrt_rational(r: &Rational) -> Value {
+    let (n, m) = r.clone().into_numer_denom();
+    // √(n/m) = √(n·m)/m
+    let (s, d) = reduce_surd(n * &m);
+    let b = Rational::from((s, m));
+    if d == 1 { Value::Exact(b) } else { Value::Quad(Rational::new(), b, d) }
+}
+
+fn quad(a: Rational, b: Rational, d: Integer) -> Value {
+    if b.is_zero() { Value::Exact(a) } else { Value::Quad(a, b, d) }
+}
+
+/// Both operands over one surd √d, if they share it: rationals fit any, and b√d2 = (b·k/d1)√d1 when d1·d2 = k²
+fn align(x: &Value, y: &Value) -> Option<(Rational, Rational, Rational, Rational, Integer)> {
+    match (x, y) {
+        (Value::Quad(a1, b1, d1), Value::Quad(a2, b2, d2)) => {
+            if d1 == d2 {
+                return Some((a1.clone(), b1.clone(), a2.clone(), b2.clone(), d1.clone()));
+            }
+            let prod = Integer::from(d1 * d2);
+            if !prod.is_perfect_square() {
+                return None;
+            }
+            let b2 = Rational::from(b2 * Rational::from((prod.sqrt(), d1.clone())));
+            Some((a1.clone(), b1.clone(), a2.clone(), b2, d1.clone()))
+        }
+        (Value::Quad(a, b, d), Value::Exact(r)) => Some((a.clone(), b.clone(), r.clone(), Rational::new(), d.clone())),
+        (Value::Exact(r), Value::Quad(a, b, d)) => Some((r.clone(), Rational::new(), a.clone(), b.clone(), d.clone())),
+        // only reached from the powers of a surd; any d does for two rationals
+        (Value::Exact(r1), Value::Exact(r2)) => Some((r1.clone(), Rational::new(), r2.clone(), Rational::new(), Integer::from(2))),
+        _ => None,
+    }
+}
+
+/// Exact arithmetic in ℚ(√d); None when the operands do not share a surd or the result leaves it
+fn quad_binop(op: &str, x: &Value, y: &Value) -> Option<Value> {
+    if let ("^", Value::Exact(e)) = (op, y) {
+        if *e.denom() != 1 || !matches!(x, Value::Quad(..)) {
+            return None;
+        }
+        let n = e.numer().to_i32()?;
+        let mut base = x.clone();
+        let mut acc = Value::Exact(Rational::from(1));
+        let mut m = n.unsigned_abs();
+        while m > 0 {
+            if m & 1 == 1 {
+                acc = quad_binop("*", &acc, &base)?;
+            }
+            base = quad_binop("*", &base, &base)?;
+            m >>= 1;
+        }
+        return if n < 0 { quad_binop("/", &Value::Exact(Rational::from(1)), &acc) } else { Some(acc) };
+    }
+    let (a1, b1, a2, b2, d) = align(x, y)?;
+    let bd = |u: &Rational, v: &Rational| Rational::from(u * v) * &d;
+    Some(match op {
+        "+" => quad(a1 + a2, b1 + b2, d),
+        "-" => quad(a1 - a2, b1 - b2, d),
+        "*" => {
+            let a = Rational::from(&a1 * &a2) + bd(&b1, &b2);
+            let b = Rational::from(&a1 * &b2) + Rational::from(&a2 * &b1);
+            quad(a, b, d)
+        }
+        "/" => {
+            if a2.is_zero() && b2.is_zero() {
+                fail("division by zero".into());
+            }
+            // multiply by the conjugate; a2² − b2²·d ≠ 0 since d is not a square
+            let norm = Rational::from(&a2 * &a2) - bd(&b2, &b2);
+            let a = (Rational::from(&a1 * &a2) - bd(&b1, &b2)) / &norm;
+            let b = (Rational::from(&b1 * &a2) - Rational::from(&a1 * &b2)) / &norm;
+            quad(a, b, d)
+        }
+        _ => return None,
+    })
+}
+
+/// Sign of a + b√d (never zero for b ≠ 0)
+fn quad_sign(a: &Rational, b: &Rational, d: &Integer) -> Ordering {
+    let (sa, sb) = (a.cmp0(), b.cmp0());
+    if sa != Ordering::Less && sb == Ordering::Greater || sa == Ordering::Greater && sb != Ordering::Less {
+        return Ordering::Greater;
+    }
+    if sa != Ordering::Greater && sb == Ordering::Less || sa == Ordering::Less && sb != Ordering::Greater {
+        return Ordering::Less;
+    }
+    // opposite signs: compare a² with b²·d
+    let a2 = Rational::from(a * a);
+    let b2d = Rational::from(b * b) * d;
+    if sa == Ordering::Greater { a2.cmp(&b2d) } else { b2d.cmp(&a2) }
+}
+
+/// Outward-rounded enclosure of a + b√d
+fn quad_interval(a: &Rational, b: &Rational, d: &Integer, prec: u32) -> Value {
+    let fd = Float::with_val(d.significant_bits().max(1), d);
+    let root = Value::Interval(dn(prec, fd.sqrt_ref()), up(prec, fd.sqrt_ref()));
+    let scaled = binop("*", &Value::Exact(b.clone()), &root, prec);
+    binop("+", &Value::Exact(a.clone()), &scaled, prec)
 }
 
 fn dn<T>(prec: u32, v: T) -> Float where Float: AssignRound<T, Round = Round, Ordering = Ordering> {
@@ -38,6 +160,7 @@ impl Value {
     fn bounds(&self, prec: u32) -> Option<(Float, Float)> {
         match self {
             Value::Exact(r) => Some((dn(prec, r), up(prec, r))),
+            Value::Quad(a, b, d) => quad_interval(a, b, d, prec).bounds(prec),
             Value::Interval(lo, hi) => Some((lo.clone(), hi.clone())),
             Value::Unknown => None,
         }
@@ -46,6 +169,10 @@ impl Value {
     fn to_integer(&self) -> Integer {
         match self {
             Value::Exact(r) => r.numer().clone(),
+            Value::Quad(..) => {
+                let (lo, hi) = self.bounds(256).unwrap();
+                Value::Interval(lo, hi).to_integer()
+            }
             Value::Interval(lo, hi) => match (lo.to_integer(), hi.to_integer()) {
                 (Some(a), Some(b)) if a == b => a,
                 _ => fail("integer argument is not determined at this precision".into()),
@@ -75,6 +202,21 @@ fn contains_zero(lo: &Float, hi: &Float) -> bool {
 }
 
 fn binop(op: &str, a: &Value, b: &Value, prec: u32) -> Value {
+    if matches!(a, Value::Quad(..)) || matches!(b, Value::Quad(..)) {
+        if let Some(v) = quad_binop(op, a, b) {
+            return v;
+        }
+        let widen = |v: &Value| match v {
+            Value::Quad(x, y, d) => quad_interval(x, y, d, prec),
+            _ => v.clone(),
+        };
+        return binop(op, &widen(a), &widen(b), prec);
+    }
+    if let (Value::Exact(ra), Value::Exact(rb), "^") = (a, b, op) {
+        if *rb == Rational::from((1, 2)) && *ra >= 0 {
+            return sqrt_rational(ra);
+        }
+    }
     if let (Value::Exact(ra), Value::Exact(rb)) = (a, b) {
         // exact unless the exponent is fractional
         if op != "^" || *rb.denom() == 1 {
@@ -178,12 +320,9 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
         } else if el_lower == "e" {
             stack.push(Value::Interval(dn(prec, one.exp_ref()), up(prec, one.exp_ref())));
         } else if el_lower == "phi" {
-            let five = Float::with_val(prec, 5);
-            let (sl, sh) = (dn(prec, five.sqrt_ref()), up(prec, five.sqrt_ref()));
-            stack.push(Value::Interval(dn(prec, &sl + 1u32) / 2u32, up(prec, &sh + 1u32) / 2u32));
+            stack.push(Value::Quad(Rational::from((1, 2)), Rational::from((1, 2)), Integer::from(5)));
         } else if el_lower == "sqrt2" {
-            let two = Float::with_val(prec, 2);
-            stack.push(Value::Interval(dn(prec, two.sqrt_ref()), up(prec, two.sqrt_ref())));
+            stack.push(Value::Quad(Rational::new(), Rational::from(1), Integer::from(2)));
         } else if el_lower == "gamma" {
             stack.push(Value::Interval(dn(prec, Constant::Euler), up(prec, Constant::Euler)));
         }
@@ -276,19 +415,15 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
             }
             stack.push(Value::Exact(Rational::from(candidate)));
         }
-        // Square root - exact for perfect squares of rationals
+        // Square root - exact for rationals (a square or a quadratic surd)
         else if el == "sqrt" {
             let a = pop(&mut stack);
             if let Value::Exact(r) = &a {
                 if *r < 0 {
                     fail(format!("square root of negative {}", r));
                 }
-                let (n, nr) = r.numer().clone().sqrt_rem(Integer::new());
-                let (d, dr) = r.denom().clone().sqrt_rem(Integer::new());
-                if nr == 0 && dr == 0 {
-                    stack.push(Value::Exact(Rational::from((n, d))));
-                    continue;
-                }
+                stack.push(sqrt_rational(r));
+                continue;
             }
             stack.push(match a.bounds(prec) {
                 None => Value::Unknown,
@@ -320,6 +455,7 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
 
     match stack.pop().unwrap_or(Value::Exact(Rational::from(0))) {
         Value::Exact(r) => Enclosure::Exact(r),
+        Value::Quad(a, b, d) => Enclosure::Quadratic(a, b, d),
         Value::Unknown => Enclosure::Unknown,
         Value::Interval(lo, hi) => {
             let (lo, hi) = (lo.to_rational().unwrap(), hi.to_rational().unwrap());
@@ -329,11 +465,42 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
     }
 }
 
+/// Quadratic values as an outward-rounded interval at `precision` bits; others unchanged
+pub fn enclose(e: Enclosure, precision: u32) -> Enclosure {
+    let Enclosure::Quadratic(a, b, d) = &e else { return e };
+    let (lo, hi) = quad_interval(a, b, d, precision).bounds(precision).unwrap();
+    Enclosure::Interval(lo.to_rational().unwrap(), hi.to_rational().unwrap())
+}
+
+/// |n / d| for exact or quadratic values over one surd; None when the surds differ
+pub fn exact_quotient_abs(n: &Enclosure, d: &Enclosure) -> Option<Enclosure> {
+    let value = |e: &Enclosure| match e {
+        Enclosure::Exact(r) => Some(Value::Exact(r.clone())),
+        Enclosure::Quadratic(a, b, d) => Some(Value::Quad(a.clone(), b.clone(), d.clone())),
+        _ => None,
+    };
+    let (n, d) = (value(n)?, value(d)?);
+    Some(match (n, d) {
+        (Value::Exact(a), Value::Exact(b)) => Enclosure::Exact(Rational::from(a / b).abs()),
+        (n, d) => match quad_binop("/", &n, &d)? {
+            Value::Exact(r) => Enclosure::Exact(r.abs()),
+            Value::Quad(a, b, d) => {
+                if quad_sign(&a, &b, &d) == Ordering::Less {
+                    Enclosure::Quadratic(-a, -b, d)
+                } else {
+                    Enclosure::Quadratic(a, b, d)
+                }
+            }
+            _ => unreachable!(),
+        },
+    })
+}
+
 /// Point value of an RPN expression (exact, or the lower end of its enclosure)
 pub fn parse_rpn(s: &str, precision: u32) -> (Integer, Integer) {
-    let r = match eval_rpn(s, precision) {
+    let r = match enclose(eval_rpn(s, precision), precision) {
         Enclosure::Exact(r) | Enclosure::Interval(r, _) => r,
-        Enclosure::Unknown => Rational::from(0),
+        _ => Rational::from(0),
     };
     r.into_numer_denom()
 }
@@ -462,14 +629,30 @@ mod tests {
         let Enclosure::Interval(lo, hi) = eval_rpn("pi", 64) else { panic!() };
         let pi = Rational::from((Integer::from_str_radix("3243f6a8885a308d313198a2e037", 16).unwrap(), Integer::from(1) << 108u32));
         assert!(lo < pi && pi < hi && Rational::from(&hi - &lo) < Rational::from((1u32, Integer::from(1) << 60u32)));
-        for expr in ["2 sqrt 2 ^", "2 sqrt 2 sqrt *", "2 0.5 ^ 2 0.5 ^ *"] {
-            let Enclosure::Interval(lo, hi) = eval_rpn(expr, 64) else { panic!("{}", expr) };
-            assert!(lo < 2 && hi > 2, "{}", expr);
-        }
+        let Enclosure::Interval(lo, hi) = eval_rpn("2 sqrt pi * pi /", 64) else { panic!() };
+        assert!(Rational::from(&lo * &lo) < 2 && Rational::from(&hi * &hi) > 2);
+        let Enclosure::Interval(lo, hi) = eval_rpn("2 sqrt 3 sqrt + 2 sqrt 3 sqrt - *", 64) else { panic!() };
+        assert!(lo < -1 && hi > -1);
         let Enclosure::Interval(lo, hi) = eval_rpn("pi pi -", 64) else { panic!() };
         assert!(lo < 0 && hi > 0);
         assert_eq!(eval_rpn("1 pi pi - /", 64), Enclosure::Unknown);
         assert_eq!(eval_rpn("pi 0 *", 64), Enclosure::Exact(Rational::new()));
+    }
+
+    #[test]
+    fn quadratic_surds_stay_exact() {
+        let q = |a: (i32, i32), b: (i32, i32), d: u32| Enclosure::Quadratic(Rational::from(a), Rational::from(b), Integer::from(d));
+        let ex = |n: i32| Enclosure::Exact(Rational::from(n));
+        assert_eq!(eval_rpn("phi", 64), q((1, 2), (1, 2), 5));
+        assert_eq!(eval_rpn("8 sqrt", 64), q((0, 1), (2, 1), 2));
+        assert_eq!(eval_rpn("3 4 / sqrt", 64), q((0, 1), (1, 2), 3));
+        assert_eq!(eval_rpn("2 0.5 ^", 64), q((0, 1), (1, 1), 2));
+        for (expr, v) in [("2 sqrt 2 sqrt *", 2), ("2 sqrt 8 sqrt *", 4), ("phi 2 ^ phi - 1 -", 0),
+                          ("2 sqrt 2 ^", 2), ("sqrt2 inv 2 sqrt * ", 1), ("1 2 sqrt + 1 2 sqrt - *", -1)] {
+            assert_eq!(eval_rpn(expr, 64), ex(v), "{}", expr);
+        }
+        // a different surd leaves Q(√d): enclosed instead
+        assert!(matches!(eval_rpn("2 sqrt 3 sqrt +", 64), Enclosure::Interval(..)));
     }
 
     #[test]

@@ -217,7 +217,7 @@ fn tuples_switch() {
     let run = egypt(&["--raw", "-t", "100", "-p", "8192", "pi", "1"]);
     assert_eq!(run.stdout.lines().count(), 101);
     // a rational value never settles: report it and fail
-    for args in [&["2 sqrt 2 sqrt *", "1"][..], &["-t", "5", "pi pi -", "1"][..]] {
+    for args in [&["gamma gamma -", "1"][..], &["-t", "5", "pi pi -", "1"][..], &["-p", "256", "pi pi -", "1"][..]] {
         let run = egypt(args);
         assert_eq!(run.code, 1, "{:?}", args);
         assert!(run.stderr.contains("settled"), "{}", run.stderr);
@@ -227,11 +227,30 @@ fn tuples_switch() {
 }
 
 #[test]
+fn quadratic_irrationals_are_exact() {
+    let rows = |args: &[&str]| -> Vec<String> { egypt(args).stdout.lines().map(String::from).collect() };
+    for x in ["phi", "7 sqrt 11 /", "2 sqrt 3 * 1 +", "1 2 sqrt 3 / -", "phi inv 5 sqrt +", "3 4 / sqrt"] {
+        let exact = rows(&["--raw", "-t", "40", x, "1"]);
+        let interval = rows(&["--raw", "-p", "8192", x, "1"]);
+        assert!(exact.len() >= 40 && exact[..] == interval[..exact.len()], "{}", x);
+    }
+    // the default is 32 tuples, plus the integer part
+    assert_eq!(rows(&["--raw", "7 sqrt", "1"]).len(), 33);
+    assert_eq!(rows(&["--raw", "pi", "1"]).len(), 33);
+    // exact cancellation instead of an enclosure that never settles
+    assert_eq!(rows(&["2 sqrt 2 sqrt *", "1"]), ["2\t1"]);
+    assert_eq!(rows(&["phi 2 ^ phi -", "1"]), ["1\t1"]);
+}
+
+#[test]
 fn pell_switch() {
     let run = golden("pell_13", &["13 sqrt", "1", "--pell", "-p", "64"]);
     assert!(run.stderr.contains("Fundamental solution (norm=1): p=649, q=180"), "{}", run.stderr);
     let run = golden("pell_cattle", &["4729494 sqrt", "1", "--pell", "-p", "512"]);
     assert!(run.stdout.lines().last().unwrap().ends_with("\t1"));
+    // the CF of √D is exact, so no precision is needed
+    assert_eq!(egypt(&["4729494 sqrt", "1", "--pell"]).stdout, run.stdout);
+    assert_eq!(egypt(&["49 sqrt", "1", "--pell"]).code, 2);
 }
 
 #[test]
