@@ -380,10 +380,8 @@ fn as_egyptian_fraction_irrational(s: &Settled, args: &Args) -> Vec<(Integer, In
         let (a, b) = s.value.clone().into_numer_denom();
         return as_egyptian_fraction_descent(&a, &b, args);
     }
+    // integer part first, then CF order, which is already largest first
     let mut res = s.tuples.clone();
-
-    // Sort by unit fraction size (large → small)
-    sort_by_fraction_size(&mut res);
 
     let limit = args.limit.max(2);
     if !args.raw {
@@ -642,22 +640,6 @@ fn warn_unsettled(s: &Settled, args: &Args) -> bool {
     }
     eprintln!("# only {} of {} tuples settled at {} bits (raise -p; the value may be rational)", s.complete, wanted, s.precision);
     true
-}
-
-/// Calculate the smallest denominator a raw tuple produces (for sorting)
-/// For (u, v, i, j): smallest denom = (u-v+v*i)*(u+v*i) when i=1
-fn tuple_min_denominator(u: &Integer, v: &Integer) -> Integer {
-    // First unit fraction: 1/(u*(u+v))
-    u.clone() * (u.clone() + v)
-}
-
-/// Sort tuples by unit fraction size (large → small = small denominator first)
-fn sort_by_fraction_size(tuples: &mut Vec<(Integer, Integer, Integer, Integer)>) {
-    tuples.sort_by(|a, b| {
-        let denom_a = tuple_min_denominator(&a.0, &a.1);
-        let denom_b = tuple_min_denominator(&b.0, &b.1);
-        denom_a.cmp(&denom_b)  // smaller denominator = larger fraction = comes first
-    });
 }
 
 /// Decimal conversion is superlinear and dominates large outputs; hex is linear
