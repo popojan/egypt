@@ -80,7 +80,10 @@ struct Args {
 fn parse_limit(s: &str) -> Result<usize, String> {
     match s {
         "inf" => Ok(usize::MAX),
-        _ => s.parse().map_err(|e| format!("{e} (expected a number or `inf`)")),
+        _ => match s.parse() {
+            Ok(0) => Err("must be at least 1".into()),
+            r => r.map_err(|e| format!("{e} (expected a number or `inf`)")),
+        },
     }
 }
 
@@ -251,7 +254,7 @@ fn as_egyptian_fraction(a:&Integer, b:&Integer, args: &Args)->Vec<(Integer, Inte
         &a,
         &b,
         args.reverse, &mut res);
-    let limit = args.limit.max(2);
+    let limit = args.limit;
     if !args.raw {
         res = halve_symbolic_sums(&res, limit, args.greedy);
         res = expand(&res);
@@ -383,7 +386,7 @@ fn as_egyptian_fraction_irrational(s: &Settled, args: &Args) -> Vec<(Integer, In
     // integer part first, then CF order, which is already largest first
     let mut res = s.tuples.clone();
 
-    let limit = args.limit.max(2);
+    let limit = args.limit;
     if !args.raw {
         res = halve_symbolic_sums(&res, limit, args.greedy);
         res = expand(&res);
@@ -460,6 +463,11 @@ fn halve_symbolic_sums(a: &Vec<(Integer, Integer, Integer, Integer)>, limit: usi
                 if !num.is_zero() {
                     as_egyptian_fraction_symbolic(&num, &(b * &d), false, &mut stack);
                 }
+            } else if a == 2u32 {
+                // halving 2/b would give 0/b + 2/b; b is odd, so split it into two unit fractions
+                let d = (b.clone() + 1u32) / &two;
+                ret.push((Integer::from(1), d.clone() - 1u32, Integer::from(1), Integer::from(1)));
+                ret.push((Integer::from(1), b * d - 1u32, Integer::from(1), Integer::from(1)));
             } else if a.is_odd() {
                 let a1 = a.sub(&Integer::from(1)).div(&two);
                 let a2 = a1.clone().add(&Integer::from(1));
@@ -837,7 +845,7 @@ mod tests {
         ];
         let modes: [&[&str]; 5] = [&[], &["-g"], &["-m"], &["-m", "-r"], &["--descent"]];
         for (a, b) in inputs {
-            for limit in ["2", "8"] {
+            for limit in ["1", "2", "8"] {
                 for mode in modes {
                     let mut cli = vec!["-l", limit, a, b];
                     cli.extend_from_slice(mode);
@@ -845,6 +853,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bisect_at_limit_one_gives_single_term_tuples() {
+        for (a, b) in [("7", "19"), ("2023", "2024"), ("58", "3511471"), ("5", "3"), ("49 sqrt", "11")] {
+            for greedy in [false, true] {
+                let mut cli = vec!["--raw", "--bisect", "-l", "1", a, b];
+                if greedy { cli.push("-g"); }
+                let args = Args::parse_from(std::iter::once("egypt").chain(cli.iter().copied()));
+                let Input::Rational(num, den) = resolve_input(&args.numerator, &args.denominator, &args)
+                    else { panic!("{:?}", cli) };
+                let mut sum = Rational::new();
+                for (u, v, i, j) in as_egyptian_fraction(&num, &den, &args) {
+                    if v.is_zero() && j.is_zero() {
+                        sum += u;
+                    } else {
+                        assert!(i == 1 && j == 1, "({u}, {v}, {i}, {j}) in {:?}", cli);
+                        let (n, d) = calculate_raw_sum(&u, &v, &i, &j);
+                        sum += Rational::from((n, d));
+                    }
+                }
+                assert_eq!(sum, Rational::from((num, den)), "{:?}", cli);
+            }
+        }
+        assert!(Args::try_parse_from(["egypt", "-l", "0", "1", "2"]).is_err());
     }
 
     #[test]
