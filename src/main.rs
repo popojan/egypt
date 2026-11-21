@@ -441,45 +441,44 @@ fn calculate_raw_sum(u:&Integer, v:&Integer, i:&Integer, j:&Integer) -> (Integer
     (num.div(&gcd), den.div(&gcd))
 }
 
+/// Replace every tuple of more than `limit` terms, in place, by the tuples of a split of its sum
 fn halve_symbolic_sums(a: &Vec<(Integer, Integer, Integer, Integer)>, limit: usize, greedy: bool)
     -> Vec<(Integer, Integer, Integer, Integer)>
 {
-    let mut stack = a.clone();
-    let mut ret = vec![] ;
+    let unit = |d: Integer| (Integer::from(1), d - 1u32, Integer::from(1), Integer::from(1));
+    // reversed, so that popping yields input order
+    let mut stack: Vec<_> = a.iter().rev().cloned().collect();
+    let mut ret = vec![];
     let limit = Integer::from(limit);
     let two = Integer::from(2);
-    while !stack.is_empty() {
-        let (u, v, i, j) = stack.pop().unwrap();
+    while let Some((u, v, i, j)) = stack.pop() {
         let term_count = j.clone().sub(&i).add(&Integer::from(1));
         if term_count.le(&limit) {
             ret.push((u, v, i, j));
-        } else {
-            let (a, b) = calculate_raw_sum(&u, &v, &i, &j);
-            if greedy {
-                // largest unit fraction 1/d <= a/b; remainder numerator is < a, so this terminates
-                let d = (b.clone() + &a - 1u32) / &a;
-                ret.push((Integer::from(1), d.clone() - 1u32, Integer::from(1), Integer::from(1)));
-                let num = a * &d - &b;
-                if !num.is_zero() {
-                    as_egyptian_fraction_symbolic(&num, &(b * &d), false, &mut stack);
-                }
-            } else if a == 2u32 {
-                // halving 2/b would give 0/b + 2/b; b is odd, so split it into two unit fractions
-                let d = (b.clone() + 1u32) / &two;
-                ret.push((Integer::from(1), d.clone() - 1u32, Integer::from(1), Integer::from(1)));
-                ret.push((Integer::from(1), b * d - 1u32, Integer::from(1), Integer::from(1)));
-            } else if a.is_odd() {
-                let a1 = a.sub(&Integer::from(1)).div(&two);
-                let a2 = a1.clone().add(&Integer::from(1));
-                as_egyptian_fraction_symbolic(&a1, &b, false, &mut stack);
-                as_egyptian_fraction_symbolic(&a2, &b, false, &mut stack);
-            } else {
-                let a1 = a.div(&two).sub(&Integer::from(1));
-                let a2 = a1.clone().add(&two);
-                as_egyptian_fraction_symbolic(&a1, &b, false, &mut stack);
-                as_egyptian_fraction_symbolic(&a2, &b, false, &mut stack);
-            }
+            continue;
         }
+        let (a, b) = calculate_raw_sum(&u, &v, &i, &j);
+        let mut parts = vec![];
+        if greedy {
+            // largest unit fraction 1/d <= a/b; remainder numerator is < a, so this terminates
+            let d = (b.clone() + &a - 1u32) / &a;
+            parts.push(unit(d.clone()));
+            let num = a * &d - &b;
+            if !num.is_zero() {
+                as_egyptian_fraction_symbolic(&num, &(b * &d), false, &mut parts);
+            }
+        } else if a == 2u32 {
+            // halving 2/b would give 0/b + 2/b; b is odd, so split it into two unit fractions
+            let d = (b.clone() + 1u32) / &two;
+            parts.push(unit(d.clone()));
+            parts.push(unit(b * d));
+        } else {
+            let a1 = if a.is_odd() { (a.clone() - 1u32) / &two } else { a.clone() / &two - 1u32 };
+            let a2 = a - &a1;
+            as_egyptian_fraction_symbolic(&a1, &b, false, &mut parts);
+            as_egyptian_fraction_symbolic(&a2, &b, false, &mut parts);
+        }
+        stack.extend(parts.into_iter().rev());
     }
     ret
 }

@@ -106,6 +106,8 @@ fn raw_bisect_and_limit_switches() {
     golden("raw_bisect_limit3", &["--raw", "--bisect", "-l", "3", "58", "3511471"]);
     golden("raw_bisect_greedy", &["--raw", "--bisect", "-l", "8", "-g", "58", "3511471"]);
     golden("limit_1", &["-l", "1", "58", "3511471"]);
+    // nothing over the limit: --bisect leaves the raw tuples and their order alone
+    assert_eq!(egypt(&["--raw", "--bisect", "22", "7"]).stdout, egypt(&["--raw", "22", "7"]).stdout);
     golden("integer_part", &["22", "7"]);
     golden("exact_expression", &["1 3 /", "0.7"]);
 }
