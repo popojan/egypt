@@ -137,6 +137,8 @@ the design, and `scripts/bench_descent.py` to reproduce the numbers.
 ## Irrational / Transcendental Numbers
 
 Supports RPN expressions with constants: `pi`, `e`, `phi` (golden ratio), `sqrt2`, `gamma` (Euler-Mascheroni).
+`%` is the floored modulo (also of rationals and irrationals: `pi 1 %` is the fractional part), and
+`a e m powmod` gives a^e mod m for integers without forming a^e.
 
 ```bash
 # Pi/4 as Egypt fractions (raw symbolic tuples)

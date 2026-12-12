@@ -259,6 +259,13 @@ impl Value {
         }
     }
 
+    fn exact_integer(&self, op: &str) -> Integer {
+        match self {
+            Value::Exact(r) if *r.denom() == 1 => r.numer().clone(),
+            _ => fail(format!("{} needs integer arguments", op)),
+        }
+    }
+
     fn to_u64(&self) -> u64 {
         self.to_integer().to_u64().unwrap_or(0)
     }
@@ -375,12 +382,28 @@ fn int_pow(a: &Value, n: &Integer, prec: u32) -> Value {
     if e > 0 { p } else { binop("/", &Value::Exact(Rational::from(1)), &p, prec) }
 }
 
+/// a mod b = a − b·⌊a/b⌋, failing when ⌊a/b⌋ is not determined at this precision
+fn modulo(a: &Value, b: &Value, prec: u32) -> Value {
+    if matches!(b, Value::Exact(r) if r.is_zero()) {
+        fail("modulo zero".into());
+    }
+    let k = match binop("/", a, b, prec) {
+        Value::Exact(q) => q.floor(),
+        q => match q.bounds(prec) {
+            Some((lo, hi)) if lo.clone().floor() == hi.clone().floor() => lo.floor().to_rational().unwrap(),
+            _ => fail("modulo quotient is not determined at this precision".into()),
+        },
+    };
+    binop("-", a, &binop("*", b, &Value::Exact(k), prec), prec)
+}
+
 /// Unified RPN calculator supporting both exact rational and irrational operations.
 ///
 /// Supported tokens:
 /// - Numbers: integers of any size, decimals and scientific notation (all exact)
 /// - Constants: pi, e, phi (golden ratio), sqrt2, gamma (Euler-Mascheroni)
-/// - Binary ops: +, -, *, /, ^
+/// - Binary ops: +, -, *, /, ^, % (floored modulo, also of rationals and irrationals)
+/// - Ternary op: powmod (a e m powmod = a^e mod m, integers)
 /// - Unary ops: sqrt, inv, !, # (primorial: product of primes <= n), p (nth prime), np (next prime), pp (prev prime), fib
 /// - Aggregators: seq (range), sum, prod, lcm
 ///
@@ -411,6 +434,25 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
             let b = pop(&mut stack);
             let a = pop(&mut stack);
             stack.push(binop(el, &a, &b, prec));
+        }
+        // Floored modulo a − b·⌊a/b⌋ (sign of b); exact surds and e-images stay exact
+        else if el == "%" {
+            let b = pop(&mut stack);
+            let a = pop(&mut stack);
+            stack.push(modulo(&a, &b, prec));
+        }
+        // a e m powmod -> a^e mod m in [0, |m|), without forming a^e; e < 0 needs a invertible mod m
+        else if el == "powmod" {
+            let m = pop(&mut stack).exact_integer("powmod");
+            let e = pop(&mut stack).exact_integer("powmod");
+            let a = pop(&mut stack).exact_integer("powmod");
+            if m.is_zero() {
+                fail("powmod modulo zero".into());
+            }
+            match a.pow_mod(&e, &m) {
+                Ok(r) => stack.push(Value::Exact(Rational::from(r))),
+                Err(a) => fail(format!("powmod: {} is not invertible modulo {}", a, m)),
+            }
         }
         // Sequence generator: a b seq -> pushes a, a+1, ..., b
         else if el == "seq" {
@@ -700,6 +742,23 @@ mod tests {
         exact("2 -2 ^", "1", "4");
         exact("2 107 ^ 1 -", "162259276829213363391578010288127", "1");
         exact("4 inv", "1", "4");
+    }
+
+    #[test]
+    fn modulo() {
+        exact("17 5 %", "2", "1");
+        exact("-17 5 %", "3", "1");
+        exact("17 -5 %", "-3", "1");
+        exact("7 2 / 1 %", "1", "2");
+        exact("2 127 ^ 1 - 1000000007 %", "639816141", "1");
+        exact("2 127 1000000007 powmod", "639816142", "1");
+        exact("3 -1 7 powmod", "5", "1");
+        exact("-3 3 7 powmod", "1", "1");
+        let q = |a: (i32, i32), b: (i32, i32), d: u32| Enclosure::Quadratic(Rational::from(a), Rational::from(b), Integer::from(d));
+        assert_eq!(eval_rpn("phi 1 %", 64), q((-1, 2), (1, 2), 5));
+        assert_eq!(eval_rpn("e 1 %", 64), Enclosure::MobiusE([1, -2, 0, 1].map(Rational::from)));
+        let Enclosure::Interval(lo, hi) = eval_rpn("pi 1 %", 64) else { panic!() };
+        assert!(lo > Rational::from((14159, 100000)) && hi < Rational::from((1416, 10000)));
     }
 
     #[test]
