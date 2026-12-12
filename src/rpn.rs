@@ -397,14 +397,85 @@ fn modulo(a: &Value, b: &Value, prec: u32) -> Value {
     binop("-", a, &binop("*", b, &Value::Exact(k), prec), prec)
 }
 
+/// ln x; rational only at x = 1, e, 1/e (Lindemann–Weierstrass), so other values are enclosed
+fn log(x: &Value, prec: u32) -> Value {
+    match x {
+        Value::Exact(r) if *r == 1 => return Value::Exact(Rational::new()),
+        Value::MobE([a, b, c, d]) if b.is_zero() && c.is_zero() && a == d => return Value::Exact(Rational::from(1)),
+        Value::MobE([a, b, c, d]) if a.is_zero() && d.is_zero() && b == c => return Value::Exact(Rational::from(-1)),
+        _ => {}
+    }
+    let Some((lo, hi)) = x.bounds(prec) else { return Value::Unknown };
+    if hi <= 0 {
+        fail("logarithm of a non-positive value".into());
+    }
+    if lo <= 0 {
+        return Value::Unknown;
+    }
+    Value::Interval(dn(prec, lo.ln_ref()), up(prec, hi.ln_ref()))
+}
+
+/// log_b a = ln a / ln b, exact when a and b are rational powers of one rational
+fn logb(a: &Value, b: &Value, prec: u32) -> Value {
+    if let (Value::Exact(x), Value::Exact(y)) = (a, b) {
+        if *x <= 0 || *y <= 0 {
+            fail("logarithm of a non-positive value".into());
+        }
+        if *y == 1 {
+            fail("logarithm to base 1".into());
+        }
+        if let Some(r) = rational_log(x, y) {
+            return Value::Exact(r);
+        }
+    }
+    let lb = log(b, prec);
+    if matches!(&lb, Value::Exact(r) if r.is_zero()) {
+        fail("logarithm to base 1".into());
+    }
+    binop("/", &log(a, prec), &lb, prec)
+}
+
+/// p/q with x^q = y^p, else None (log_y x is then transcendental, by Gelfond–Schneider).
+/// Such x = γ^p, y = γ^q, so H = max(num, den) has H(x) = H(γ)^|p| and H(y) = H(γ)^q,
+/// whose common base a multiplicative Euclid finds without factoring
+fn rational_log(x: &Rational, y: &Rational) -> Option<Rational> {
+    if *x == 1 {
+        return Some(Rational::new());
+    }
+    let h = |r: &Rational| r.numer().max(r.denom()).clone();
+    let (hx, hy) = (h(x), h(y));
+    let (mut u, mut v) = (hx.clone(), hy.clone());
+    let base = loop {
+        if u < v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        let (rest, k) = u.remove_factor(&v);
+        if k == 0 {
+            return None;
+        }
+        if rest == 1 {
+            break v;
+        }
+        u = rest;
+    };
+    let (s, t) = (hx.remove_factor(&base).1, hy.remove_factor(&base).1);
+    let e = Rational::from((s, t));
+    let e = if (*x > 1) == (*y > 1) { e } else { -e };
+    // candidate only: H forgets which of num, den carries γ
+    let (p, q) = (e.numer().to_i32()?, e.denom().to_u32()?);
+    let root = |n: &Integer| Some(n.clone().root_rem(Integer::new(), q)).filter(|(_, r)| r.is_zero()).map(|(s, _)| s);
+    let gamma = Rational::from((root(y.numer())?, root(y.denom())?));
+    (gamma.pow(p) == *x).then_some(e)
+}
+
 /// Unified RPN calculator supporting both exact rational and irrational operations.
 ///
 /// Supported tokens:
 /// - Numbers: integers of any size, decimals and scientific notation (all exact)
 /// - Constants: pi, e, phi (golden ratio), sqrt2, gamma (Euler-Mascheroni)
-/// - Binary ops: +, -, *, /, ^, % (floored modulo, also of rationals and irrationals)
+/// - Binary ops: +, -, *, /, ^, % (floored modulo, also of rationals and irrationals), logb (a b logb = log_b a)
 /// - Ternary op: powmod (a e m powmod = a^e mod m, integers)
-/// - Unary ops: sqrt, inv, !, # (primorial: product of primes <= n), p (nth prime), np (next prime), pp (prev prime), fib
+/// - Unary ops: sqrt, log (natural), inv, !, # (primorial: product of primes <= n), p (nth prime), np (next prime), pp (prev prime), fib
 /// - Aggregators: seq (range), sum, prod, lcm
 ///
 /// Irrational values are carried as intervals with outward rounding at the given precision (in bits).
@@ -440,6 +511,12 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
             let b = pop(&mut stack);
             let a = pop(&mut stack);
             stack.push(modulo(&a, &b, prec));
+        }
+        // a b logb -> log_b a
+        else if el == "logb" {
+            let b = pop(&mut stack);
+            let a = pop(&mut stack);
+            stack.push(logb(&a, &b, prec));
         }
         // a e m powmod -> a^e mod m in [0, |m|), without forming a^e; e < 0 needs a invertible mod m
         else if el == "powmod" {
@@ -558,6 +635,11 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
                     Value::Interval(l, up(prec, hi.sqrt_ref()))
                 }
             });
+        }
+        // Natural logarithm
+        else if el == "log" {
+            let a = pop(&mut stack);
+            stack.push(log(&a, prec));
         }
         // Inverse
         else if el == "inv" {
@@ -759,6 +841,27 @@ mod tests {
         assert_eq!(eval_rpn("e 1 %", 64), Enclosure::MobiusE([1, -2, 0, 1].map(Rational::from)));
         let Enclosure::Interval(lo, hi) = eval_rpn("pi 1 %", 64) else { panic!() };
         assert!(lo > Rational::from((14159, 100000)) && hi < Rational::from((1416, 10000)));
+    }
+
+    #[test]
+    fn logarithms() {
+        for (expr, v) in [("1 log", (0, 1)), ("e log", (1, 1)), ("e inv log", (-1, 1)), ("e e logb", (1, 1)),
+                          ("8 2 logb", (3, 1)), ("8 4 logb", (3, 2)), ("1 8 / 2 logb", (-3, 1)), ("4 0.5 logb", (-2, 1)),
+                          ("9 4 / 3 2 / logb", (2, 1)), ("4 9 / 3 2 / logb", (-2, 1)), ("2 3 / 3 2 / logb", (-1, 1)),
+                          ("1 7 logb", (0, 1)), ("2 3000 ^ 8 logb", (1000, 1)), ("6 36 logb", (1, 2)),
+                          ("2 77 ^ 3 77 ^ / 2 21 ^ 3 21 ^ / logb", (11, 3))] {
+            assert_eq!(eval_rpn(expr, 64), Enclosure::Exact(Rational::from(v)), "{}", expr);
+        }
+        // same heights, yet no rational exponent
+        for expr in ["3 2 / 3 logb", "2 3 / 3 logb", "12 18 logb", "3 2 logb"] {
+            assert!(matches!(eval_rpn(expr, 64), Enclosure::Interval(..)), "{}", expr);
+        }
+        let Enclosure::Interval(lo, hi) = eval_rpn("2 log", 64) else { panic!() };
+        assert!(lo > Rational::from((693147, 1000000)) && hi < Rational::from((693148, 1000000)));
+        let Enclosure::Interval(lo, hi) = eval_rpn("e 2 logb", 64) else { panic!() };
+        assert!(lo > Rational::from((144269, 100000)) && hi < Rational::from((144270, 100000)));
+        let Enclosure::Interval(lo, hi) = eval_rpn("phi log", 64) else { panic!() };
+        assert!(lo > Rational::from((48121, 100000)) && hi < Rational::from((48122, 100000)));
     }
 
     #[test]
