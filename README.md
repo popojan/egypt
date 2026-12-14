@@ -141,6 +141,8 @@ Supports RPN expressions with constants: `pi`, `e`, `phi` (golden ratio), `sqrt2
 `a e m powmod` gives a^e mod m for integers without forming a^e.
 `log` is the natural logarithm and `a b logb` gives log_b a. Both are exact where the value is rational
 (`e log` is 1, `8 4 logb` is 3/2) and enclosed otherwise.
+`floor` and `ceil` are exact for rationals, surds and images of `e` (`1000 phi * floor` is 1618); of other
+irrationals they settle as the precision grows (`pi 10 30 ^ * floor`).
 
 ```bash
 # Pi/4 as Egypt fractions (raw symbolic tuples)

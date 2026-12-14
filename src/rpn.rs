@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use num_prime::nt_funcs::nth_prime;
 use rug::{Integer, Float, Rational};
 use rug::float::{Constant, Round};
-use rug::ops::{AssignRound, Pow};
+use rug::ops::{AssignRound, DivRounding, Pow};
 
 /// Value of an RPN expression: exact, or an interval that rigorously encloses it
 #[derive(Clone, Debug, PartialEq)]
@@ -382,19 +382,51 @@ fn int_pow(a: &Value, n: &Integer, prec: u32) -> Value {
     if e > 0 { p } else { binop("/", &Value::Exact(Rational::from(1)), &p, prec) }
 }
 
-/// a mod b = a − b·⌊a/b⌋, failing when ⌊a/b⌋ is not determined at this precision
+/// a mod b = a − b·⌊a/b⌋; an undetermined ⌊a/b⌋ widens the result instead of failing
 fn modulo(a: &Value, b: &Value, prec: u32) -> Value {
     if matches!(b, Value::Exact(r) if r.is_zero()) {
         fail("modulo zero".into());
     }
-    let k = match binop("/", a, b, prec) {
-        Value::Exact(q) => q.floor(),
-        q => match q.bounds(prec) {
-            Some((lo, hi)) if lo.clone().floor() == hi.clone().floor() => lo.floor().to_rational().unwrap(),
-            _ => fail("modulo quotient is not determined at this precision".into()),
-        },
-    };
-    binop("-", a, &binop("*", b, &Value::Exact(k), prec), prec)
+    let k = floor(&binop("/", a, b, prec), prec);
+    binop("-", a, &binop("*", b, &k, prec), prec)
+}
+
+/// ⌊x⌋: exact for rationals, surds and e-images (irrational, so refining always settles it);
+/// an interval gives the hull [⌊lo⌋, ⌊hi⌋], left for a higher precision to settle
+fn floor(x: &Value, prec: u32) -> Value {
+    match x {
+        Value::Exact(r) => Value::Exact(r.clone().floor()),
+        Value::Quad(a, b, d) => {
+            // x = (p + q√d)/m with m > 0, and ⌊y/m⌋ = ⌊⌊y⌋/m⌋
+            let m = Integer::from(a.denom().lcm_ref(b.denom()));
+            let p = Integer::from(a.numer() * Integer::from(&m / a.denom()));
+            let q = Integer::from(b.numer() * Integer::from(&m / b.denom()));
+            // q²d is never a square, so ⌊q√d⌋ = −⌈|q|√d⌉ = −(isqrt + 1) for q < 0
+            let s = (Integer::from(q.square_ref()) * d).sqrt();
+            let fq = if q > 0 { s } else { -s - 1 };
+            Value::Exact(Rational::from((p + fq).div_floor(&m)))
+        }
+        Value::MobE(m) => {
+            let mut prec = prec.max(64);
+            loop {
+                if let v @ Value::Exact(_) = floor(&mobius_interval(m, prec), prec) {
+                    return v;
+                }
+                prec = prec.saturating_mul(2);
+            }
+        }
+        Value::Interval(lo, hi) => {
+            let (fl, fh) = (lo.to_rational().unwrap().floor(), hi.to_rational().unwrap().floor());
+            if fl == fh { Value::Exact(fl) } else { Value::Interval(dn(prec, &fl), up(prec, &fh)) }
+        }
+        Value::Unknown => Value::Unknown,
+    }
+}
+
+/// ⌈x⌉ = −⌊−x⌋
+fn ceil(x: &Value, prec: u32) -> Value {
+    let neg = |v: &Value| binop("*", &Value::Exact(Rational::from(-1)), v, prec);
+    neg(&floor(&neg(x), prec))
 }
 
 /// ln x; rational only at x = 1, e, 1/e (Lindemann–Weierstrass), so other values are enclosed
@@ -475,7 +507,7 @@ fn rational_log(x: &Rational, y: &Rational) -> Option<Rational> {
 /// - Constants: pi, e, phi (golden ratio), sqrt2, gamma (Euler-Mascheroni)
 /// - Binary ops: +, -, *, /, ^, % (floored modulo, also of rationals and irrationals), logb (a b logb = log_b a)
 /// - Ternary op: powmod (a e m powmod = a^e mod m, integers)
-/// - Unary ops: sqrt, log (natural), inv, !, # (primorial: product of primes <= n), p (nth prime), np (next prime), pp (prev prime), fib
+/// - Unary ops: sqrt, log (natural), inv, floor, ceil, !, # (primorial: product of primes <= n), p (nth prime), np (next prime), pp (prev prime), fib
 /// - Aggregators: seq (range), sum, prod, lcm
 ///
 /// Irrational values are carried as intervals with outward rounding at the given precision (in bits).
@@ -640,6 +672,10 @@ pub fn eval_rpn(s: &str, precision: u32) -> Enclosure {
         else if el == "log" {
             let a = pop(&mut stack);
             stack.push(log(&a, prec));
+        }
+        else if el == "floor" || el == "ceil" {
+            let a = pop(&mut stack);
+            stack.push(if el == "floor" { floor(&a, prec) } else { ceil(&a, prec) });
         }
         // Inverse
         else if el == "inv" {
@@ -841,6 +877,27 @@ mod tests {
         assert_eq!(eval_rpn("e 1 %", 64), Enclosure::MobiusE([1, -2, 0, 1].map(Rational::from)));
         let Enclosure::Interval(lo, hi) = eval_rpn("pi 1 %", 64) else { panic!() };
         assert!(lo > Rational::from((14159, 100000)) && hi < Rational::from((1416, 10000)));
+    }
+
+    #[test]
+    fn floor_and_ceil() {
+        let ex = |n: &str| Enclosure::Exact(Rational::from(n.parse::<Integer>().unwrap()));
+        for (expr, v) in [("5 floor", "5"), ("5 ceil", "5"), ("7 2 / floor", "3"), ("7 2 / ceil", "4"),
+                          ("-7 2 / floor", "-4"), ("-7 2 / ceil", "-3"), ("phi floor", "1"), ("phi ceil", "2"),
+                          ("0 sqrt2 - floor", "-2"), ("0 sqrt2 - ceil", "-1"), ("1 3 / 2 sqrt 5 / + floor", "0"),
+                          ("1 3 / 0 2 sqrt 5 / - + floor", "0"), ("100 phi * floor", "161"),
+                          ("2 sqrt 10 30 ^ * floor", "1414213562373095048801688724209"),
+                          ("e floor", "2"), ("e ceil", "3"), ("e inv floor", "0"), ("0 e - floor", "-3"),
+                          ("e 10 20 ^ * floor", "271828182845904523536"), ("1 e 3 - / ceil", "-3"),
+                          ("pi floor", "3"), ("pi ceil", "4"), ("pi 10 20 ^ * floor", "314159265358979323846")] {
+            assert_eq!(eval_rpn(expr, 128), ex(v), "{}", expr);
+        }
+        // undetermined at 64 bits: the integer hull, for a higher precision to settle
+        let Enclosure::Interval(lo, hi) = eval_rpn("pi 10 20 ^ * floor", 64) else { panic!() };
+        let v = Rational::from(314159265358979323846u128);
+        assert!(*lo.denom() == 1 && *hi.denom() == 1 && lo <= v && v <= hi);
+        assert!(matches!(eval_rpn("pi pi - floor", 1024), Enclosure::Interval(..)));
+        assert!(matches!(eval_rpn("gamma 2 70 ^ * 1 %", 64), Enclosure::Interval(..)));
     }
 
     #[test]
