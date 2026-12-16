@@ -268,7 +268,9 @@ fn as_egyptian_fraction(a:&Integer, b:&Integer, args: &Args)->Vec<(Integer, Inte
         res = fix_duplicates(&res);
     } else {
         if args.bisect {
-            res = halve_symbolic_sums(&res, limit, args.greedy);
+            let split = halve_symbolic_sums(&res, limit, args.greedy);
+            // unsplit CF tuples cannot share a term
+            res = if split != res { fix_duplicates_raw(&split, limit) } else { split };
         }
     }
     res
@@ -400,7 +402,9 @@ fn as_egyptian_fraction_irrational(s: &Settled, args: &Args) -> Vec<(Integer, In
         res = fix_duplicates(&res);
     } else {
         if args.bisect {
-            res = halve_symbolic_sums(&res, limit, args.greedy);
+            let split = halve_symbolic_sums(&res, limit, args.greedy);
+            // unsplit CF tuples cannot share a term
+            res = if split != res { fix_duplicates_raw(&split, limit) } else { split };
         }
     }
     res
@@ -431,6 +435,61 @@ fn fix_duplicates(eg: &Vec<(Integer, Integer, Integer, Integer)>)
         eg.splice(i..j, expand(&new));
     }
     eg.sort_by(|x, y| { x.1.cmp(&y.1)});
+    eg
+}
+
+/// `fix_duplicates` on raw tuples: the same terms, each duplicate cut out of its tuples in place
+/// and its n/d sum put at the first occurrence, chunked to `limit` terms per tuple
+fn fix_duplicates_raw(eg: &[(Integer, Integer, Integer, Integer)], limit: usize)
+    -> Vec<(Integer, Integer, Integer, Integer)> {
+    let mut eg = eg.to_vec();
+    loop {
+        let mut where_: std::collections::HashMap<Integer, Vec<(usize, usize)>> = Default::default();
+        for (t, (u, v, i, j)) in eg.iter().enumerate() {
+            if v.is_zero() && j.is_zero() {
+                continue;
+            }
+            for k in i.to_usize().unwrap()..=j.to_usize().unwrap() {
+                let d = Integer::from(v * (k - 1)) + u;
+                where_.entry(d * (Integer::from(v * k) + u)).or_default().push((t, k));
+            }
+        }
+        // largest duplicate first, as in fix_duplicates
+        let Some((d, occ)) = where_.into_iter().filter(|(_, o)| o.len() > 1).max_by(|x, y| x.0.cmp(&y.0))
+            else { break };
+        let mut sum = vec![];
+        as_egyptian_fraction_symbolic(&Integer::from(occ.len()), &d, false, &mut sum);
+        let mut new = vec![];
+        for (t, (u, v, i, j)) in eg.into_iter().enumerate() {
+            let cuts: Vec<usize> = occ.iter().filter(|o| o.0 == t).map(|o| o.1).collect();
+            if cuts.is_empty() {
+                new.push((u, v, i, j));
+                continue;
+            }
+            let (k, j) = (cuts[0], j.to_usize().unwrap());
+            if k > i {
+                new.push((u.clone(), v.clone(), i, Integer::from(k - 1)));
+            }
+            if t == occ[0].0 {
+                for (su, sv, si, sj) in sum.drain(..) {
+                    if sv.is_zero() && sj.is_zero() {
+                        new.push((su, sv, si, sj));
+                        continue;
+                    }
+                    let (mut a, sj) = (si.to_usize().unwrap(), sj.to_usize().unwrap());
+                    while a <= sj {
+                        let b = sj.min(a.saturating_add(limit - 1));
+                        new.push((su.clone(), sv.clone(), Integer::from(a), Integer::from(b)));
+                        a = b + 1;
+                    }
+                }
+            }
+            if k < j {
+                new.push((u, v, Integer::from(k + 1), Integer::from(j)));
+            }
+        }
+        eg = new;
+    }
     eg
 }
 
@@ -849,6 +908,33 @@ mod tests {
                     let mut cli = vec!["-l", limit, a, b];
                     cli.extend_from_slice(mode);
                     check(&cli);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_bisect_expands_to_unit_output() {
+        let inputs = [
+            ("1111 p", "2222 p"), ("7", "19"), ("2023", "2024"), ("999999", "1000000"), ("58", "3511471"),
+            ("5", "3"), ("2 107 ^ 1 -", "2 127 ^ 1 -"), ("24285564808518", "223702468834263"),
+        ];
+        for (a, b) in inputs {
+            for limit in ["1", "2", "3", "8"] {
+                for greedy in [false, true] {
+                    let mut cli = vec!["-l", limit, a, b];
+                    if greedy { cli.push("-g"); }
+                    let parse = |c: &[&str]| Args::parse_from(std::iter::once("egypt").chain(c.iter().copied()));
+                    let args = parse(&cli);
+                    let Input::Rational(num, den) = resolve_input(a, b, &args) else { panic!("{:?}", cli) };
+                    let units = as_egyptian_fraction(&num, &den, &args);
+                    cli.extend(["--raw", "--bisect"]);
+                    let raw = as_egyptian_fraction(&num, &den, &parse(&cli));
+                    let lim = limit.parse::<usize>().unwrap();
+                    assert!(raw.iter().all(|t| t.2 == 0 || t.3.clone() - &t.2 < lim), "{:?}", cli);
+                    let mut got = expand(&raw);
+                    got.sort_by(|x, y| x.1.cmp(&y.1));
+                    assert_eq!(got, units, "{:?}", cli);
                 }
             }
         }
