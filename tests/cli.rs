@@ -71,6 +71,22 @@ fn fractions(stdout: &str) -> Vec<(Integer, Integer)> {
         .collect()
 }
 
+/// Denominators of the terms of raw tuples, (u+v(k-1))(u+vk) for k in i..=j, integer part skipped
+fn raw_terms(stdout: &str) -> Vec<Integer> {
+    let mut terms = vec![];
+    for line in stdout.lines() {
+        let t: Vec<Integer> = line.split('\t').map(|c| c.parse().unwrap()).collect();
+        let (u, v) = (&t[0], &t[1]);
+        if *v == 0 && t[3] == 0 {
+            continue;
+        }
+        for k in t[2].to_u64().unwrap()..=t[3].to_u64().unwrap() {
+            terms.push((Integer::from(v * (k - 1)) + u) * (Integer::from(v * k) + u));
+        }
+    }
+    terms
+}
+
 /// Same checks as wl/test.wls, plus ascending denominators
 fn assert_expansion(args: &[&str], value: &Rational) {
     let run = egypt(args);
@@ -110,6 +126,29 @@ fn raw_bisect_and_limit_switches() {
     assert_eq!(egypt(&["--raw", "--bisect", "22", "7"]).stdout, egypt(&["--raw", "22", "7"]).stdout);
     golden("integer_part", &["22", "7"]);
     golden("exact_expression", &["1 3 /", "0.7"]);
+}
+
+#[test]
+fn raw_bisect_has_the_unit_output_terms() {
+    // before the fix, these printed tuples sharing a term
+    for (a, b) in [("24285564808518", "223702468834263"), ("pi", "1")] {
+        for limit in ["1", "2", "3"] {
+            let raw = egypt(&["--raw", "--bisect", "-l", limit, a, b]);
+            let lim: u64 = limit.parse().unwrap();
+            for line in raw.stdout.lines() {
+                let t: Vec<u64> = line.split('\t').skip(2).map(|c| c.parse().unwrap()).collect();
+                assert!(t[0] == 0 || t[1] - t[0] < lim, "{} over -l {} for {}/{}", line, limit, a, b);
+            }
+            let mut got = raw_terms(&raw.stdout);
+            got.sort();
+            let terms = got.len();
+            got.dedup();
+            assert_eq!(got.len(), terms, "duplicate term at -l {} for {}/{}", limit, a, b);
+            let units: Vec<Integer> = fractions(&egypt(&["-l", limit, a, b]).stdout)
+                .into_iter().filter(|(_, d)| *d != 1).map(|(_, d)| d).collect();
+            assert_eq!(got, units, "-l {} for {}/{}", limit, a, b);
+        }
+    }
 }
 
 #[test]
@@ -155,17 +194,7 @@ fn hex_switch() {
 #[test]
 fn unbisected_output_matches_raw_tuples() {
     // with the limit above every tuple length, the terms are exactly (u+v(k-1))(u+vk)
-    let raw = egypt(&["--raw", "58", "3511471"]);
-    let mut expected: Vec<Integer> = vec![];
-    for line in raw.stdout.lines() {
-        let t: Vec<Integer> = line.split('\t').map(|c| c.parse().unwrap()).collect();
-        let (u, v) = (&t[0], &t[1]);
-        for k in t[2].to_u64().unwrap()..=t[3].to_u64().unwrap() {
-            let s_prev = Integer::from(v * (k - 1)) + u;
-            let s_k = Integer::from(v * k) + u;
-            expected.push(s_prev * s_k);
-        }
-    }
+    let mut expected = raw_terms(&egypt(&["--raw", "58", "3511471"]).stdout);
     expected.sort();
     let full = egypt(&["-l", "inf", "58", "3511471"]);
     let got: Vec<Integer> = fractions(&full.stdout).into_iter().map(|(_, b)| b).collect();
