@@ -27,7 +27,8 @@ Options:
   -x, --hex                    Print integers in hexadecimal (decimal conversion dominates large outputs)
       --batch                  Batch mode (expects numerator and denominator on each line of stdin)
   -l, --limit <LIMIT>          Maximum number of terms for breaking large symbolic sums (`inf`: no bisection) [default: 8]
-  -p, --precision <PRECISION>  Precision in bits for irrational/transcendental constants (pi, e, phi, etc.) Higher precision = more CF terms = more Egypt tuples [default: 256]
+  -p, --precision <PRECISION>  Irrational input: interval evaluation at this many bits, output what settles (with --tuples: the cap of its doubling)
+  -t, --tuples <TUPLES>        Irrational input: output N tuples, exact for quadratic irrationals, else doubling the precision from 64 bits up to max(4096, 64·N) [default: 32 unless -p is given]
       --pell                   Pell equation mode: output (q, p, norm) for sqrt(D)/1 input Finds solutions to p² - D·q² = ±1
       --descent                Divisor-residue descent: fewer terms, much larger denominators (experimental, doc/divisor-descent.md)
   -h, --help                   Print help
@@ -136,6 +137,12 @@ the design, and `scripts/bench_descent.py` to reproduce the numbers.
 ## Irrational / Transcendental Numbers
 
 Supports RPN expressions with constants: `pi`, `e`, `phi` (golden ratio), `sqrt2`, `gamma` (Euler-Mascheroni).
+`%` is the floored modulo (also of rationals and irrationals: `pi 1 %` is the fractional part), and
+`a e m powmod` gives a^e mod m for integers without forming a^e.
+`log` is the natural logarithm and `a b logb` gives log_b a. Both are exact where the value is rational
+(`e log` is 1, `8 4 logb` is 3/2) and enclosed otherwise.
+`floor` and `ceil` are exact for rationals, surds and images of `e` (`1000 phi * floor` is 1618); of other
+irrationals they settle as the precision grows (`pi 10 30 ^ * floor`).
 
 ```bash
 # Pi/4 as Egypt fractions (raw symbolic tuples)
@@ -148,11 +155,34 @@ $ egypt pi 4 --raw -p 64
 331698	364913	1	17
 6535219	6900132	1	2
 20335483	27235615	1	5
+156513558	183749173	1	1
 ```
 
 Each tuple `(u, v, i, j)` represents: `sum_{k=i}^{j} 1/((u-v+vk)(u+vk))`
 
-The `-p` flag controls precision in bits (default 256). Higher precision = more CF terms = more tuples.
+Every tuple printed for an irrational value is a true tuple of it, and two ways of computing them
+are chosen automatically:
+
+- **Quadratic irrationals** (`phi`, `sqrt2`, `7 sqrt 11 /`, `2 sqrt 3 * 1 +`, any rational
+  arithmetic over one surd √d) stay exact, and their CF comes from the integer recurrence of
+  (P + √M)/Q with no precision involved. Exact cancellation works too: `2 sqrt 2 sqrt *` is 2.
+- **Möbius images of e**, (a·e + b)/(c·e + d) with rational coefficients (`e`, `e inv`,
+  `e 1 - e 1 + /`), feed e = [2; 1, 2, 1, 1, 4, …] through a homographic transducer whose state
+  stays bounded (Raney). `e e -` is 0 and `e 2 * e /` is 2.
+- **Everything else** (`pi`, `gamma`, `^`, mixed surds, e combined with π) is evaluated as an
+  interval with outward rounding, and only the CF prefix shared by the whole interval is output.
+
+The amount of output is given in one of two ways:
+
+- `--tuples N` (`-t N`, default 32): N tuples. Intervals double the precision from 64 bits until N
+  tuples settle, up to max(4096, 64·N) bits, or up to `-p` when both are given. A tuple costs about
+  7 bits for a typical constant (Lévy's constant).
+- `-p P` alone: interval evaluation at P bits, printing whatever settles (`pi` settles 37 tuples at
+  256 bits). The last tuple may be partial: when an even quotient a_{2k} is only bounded, its first
+  min(a_lo, a_hi) unit fractions are still certain.
+
+A value that does not settle within the precision, such as `pi pi -` = 0, is reported on stderr
+with exit status 1.
 
 ```bash
 # Golden ratio
@@ -164,8 +194,8 @@ $ egypt phi 1 --raw -p 64 | head -5
 3	5	1	1
 ```
 
-Note: For irrationals, output represents a finite-precision rational approximation.
-Early tuples are stable convergents of the true constant; later ones may diverge.
+The tuples sum to a lower bound of the constant (an even convergent or semiconvergent); `--batch`
+prints that sum in its first two columns.
 
 ### Pell Equation Solver
 
@@ -173,7 +203,7 @@ Find solutions to Pell equation p² - D·q² = ±1 using `--pell` flag:
 
 ```bash
 # sqrt(13): fundamental solution 649² - 13·180² = 1
-$ egypt "13 sqrt" 1 --pell -p 64
+$ egypt "13 sqrt" 1 --pell
 q	p	norm
 1	3	-4
 ...
@@ -181,13 +211,12 @@ q	p	norm
 # Fundamental solution (norm=1): p=649, q=180
 
 # Cattle problem (D=4729494)
-$ egypt "4729494 sqrt" 1 --pell -p 512 | tail -1
+$ egypt "4729494 sqrt" 1 --pell | tail -1
 50549485234315033074477819735540408986340	109931986732829734979866232821433543901088049	1
 ```
 
-Egypt tuples encode CF convergent denominators directly, making Pell extraction
-a byproduct of the representation. Precision (`-p`) must be sufficient for the
-CF period length; use higher values for larger D.
+The CF of √D comes from the exact integer recurrence, so the convergents run until the
+fundamental solution appears, with no precision to choose.
 
 ## Note
 

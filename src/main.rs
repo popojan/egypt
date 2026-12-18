@@ -1,6 +1,8 @@
+mod exact;
 mod rpn;
 
-use crate::rpn::{_parse_rpn, parse_rpn};
+use crate::exact::{pell_rows, MobiusCf, QuadraticCf};
+use crate::rpn::{_parse_rpn, enclose, eval_rpn, exact_quotient_abs, Enclosure};
 
 use std::io::{self, BufWriter, StdoutLock, Write};
 use std::ops::{Add, Sub, Div, Mul, SubAssign, Neg};
@@ -55,10 +57,15 @@ struct Args {
     #[clap(short, long, value_parser = parse_limit, default_value_t = 8)]
     limit: usize,
 
-    /// Precision in bits for irrational/transcendental constants (pi, e, phi, etc.)
-    /// Higher precision = more CF terms = more Egypt tuples
-    #[clap(short, long, value_parser, default_value_t = 256)]
-    precision: u32,
+    /// Irrational input: interval evaluation at this many bits, output what settles
+    /// (with --tuples: the cap of its doubling)
+    #[clap(short, long, value_parser)]
+    precision: Option<u32>,
+
+    /// Irrational input: output N tuples, exact for quadratic irrationals, else doubling the
+    /// precision from 64 bits up to max(4096, 64·N) [default: 32 unless -p is given]
+    #[clap(short = 't', long, value_parser)]
+    tuples: Option<usize>,
 
     /// Pell equation mode: output (q, p, norm) for sqrt(D)/1 input
     /// Finds solutions to p² - D·q² = ±1
@@ -73,7 +80,10 @@ struct Args {
 fn parse_limit(s: &str) -> Result<usize, String> {
     match s {
         "inf" => Ok(usize::MAX),
-        _ => s.parse().map_err(|e| format!("{e} (expected a number or `inf`)")),
+        _ => match s.parse() {
+            Ok(0) => Err("must be at least 1".into()),
+            r => r.map_err(|e| format!("{e} (expected a number or `inf`)")),
+        },
     }
 }
 
@@ -215,11 +225,6 @@ fn as_egyptian_fraction_symbolic(x0: &Integer, y0: &Integer, expand: bool, ret: 
     ret[start + usize::from(is_integer_part)..].reverse();
 }
 
-/// CF version - use when stability analysis needed (irrationals)
-fn as_egyptian_fraction_symbolic_for_irrational(x0: &Integer, y0: &Integer, expand: bool, ret: &mut Vec<(Integer, Integer, Integer, Integer)>) {
-    as_egyptian_fraction_symbolic_cf(x0, y0, expand, ret)
-}
-
 fn expand(eg: &Vec<(Integer, Integer, Integer, Integer)>) -> Vec<(Integer, Integer, Integer, Integer)> {
     let mut ret = vec![];
     for (b,v,i,j) in eg.iter() {
@@ -249,7 +254,7 @@ fn as_egyptian_fraction(a:&Integer, b:&Integer, args: &Args)->Vec<(Integer, Inte
         &a,
         &b,
         args.reverse, &mut res);
-    let limit = args.limit.max(2);
+    let limit = args.limit;
     if !args.raw {
         res = halve_symbolic_sums(&res, limit, args.greedy);
         res = expand(&res);
@@ -263,7 +268,9 @@ fn as_egyptian_fraction(a:&Integer, b:&Integer, args: &Args)->Vec<(Integer, Inte
         res = fix_duplicates(&res);
     } else {
         if args.bisect {
-            res = halve_symbolic_sums(&res, limit, args.greedy);
+            let split = halve_symbolic_sums(&res, limit, args.greedy);
+            // unsplit CF tuples cannot share a term
+            res = if split != res { fix_duplicates_raw(&split, limit) } else { split };
         }
     }
     res
@@ -372,19 +379,16 @@ fn as_egyptian_fraction_descent(a: &Integer, b: &Integer, args: &Args) -> Vec<(I
     res
 }
 
-/// Egyptian fraction for irrationals: uses CF, sorts by fraction size
-/// No truncation - user controls precision, we output full CF expansion
-fn as_egyptian_fraction_irrational(a: &Integer, b: &Integer, args: &Args) -> Vec<(Integer, Integer, Integer, Integer)> {
+/// Egyptian fraction for irrationals: the settled CF tuples, sorted by fraction size
+fn as_egyptian_fraction_irrational(s: &Settled, args: &Args) -> Vec<(Integer, Integer, Integer, Integer)> {
     if args.descent {
-        return as_egyptian_fraction_descent(a, b, args);
+        let (a, b) = s.value.clone().into_numer_denom();
+        return as_egyptian_fraction_descent(&a, &b, args);
     }
-    let mut res = vec![];
-    as_egyptian_fraction_symbolic_for_irrational(&a, &b, args.reverse, &mut res);
+    // integer part first, then CF order, which is already largest first
+    let mut res = s.tuples.clone();
 
-    // Sort by unit fraction size (large → small)
-    sort_by_fraction_size(&mut res);
-
-    let limit = args.limit.max(2);
+    let limit = args.limit;
     if !args.raw {
         res = halve_symbolic_sums(&res, limit, args.greedy);
         res = expand(&res);
@@ -398,7 +402,9 @@ fn as_egyptian_fraction_irrational(a: &Integer, b: &Integer, args: &Args) -> Vec
         res = fix_duplicates(&res);
     } else {
         if args.bisect {
-            res = halve_symbolic_sums(&res, limit, args.greedy);
+            let split = halve_symbolic_sums(&res, limit, args.greedy);
+            // unsplit CF tuples cannot share a term
+            res = if split != res { fix_duplicates_raw(&split, limit) } else { split };
         }
     }
     res
@@ -432,6 +438,61 @@ fn fix_duplicates(eg: &Vec<(Integer, Integer, Integer, Integer)>)
     eg
 }
 
+/// `fix_duplicates` on raw tuples: the same terms, each duplicate cut out of its tuples in place
+/// and its n/d sum put at the first occurrence, chunked to `limit` terms per tuple
+fn fix_duplicates_raw(eg: &[(Integer, Integer, Integer, Integer)], limit: usize)
+    -> Vec<(Integer, Integer, Integer, Integer)> {
+    let mut eg = eg.to_vec();
+    loop {
+        let mut where_: std::collections::HashMap<Integer, Vec<(usize, usize)>> = Default::default();
+        for (t, (u, v, i, j)) in eg.iter().enumerate() {
+            if v.is_zero() && j.is_zero() {
+                continue;
+            }
+            for k in i.to_usize().unwrap()..=j.to_usize().unwrap() {
+                let d = Integer::from(v * (k - 1)) + u;
+                where_.entry(d * (Integer::from(v * k) + u)).or_default().push((t, k));
+            }
+        }
+        // largest duplicate first, as in fix_duplicates
+        let Some((d, occ)) = where_.into_iter().filter(|(_, o)| o.len() > 1).max_by(|x, y| x.0.cmp(&y.0))
+            else { break };
+        let mut sum = vec![];
+        as_egyptian_fraction_symbolic(&Integer::from(occ.len()), &d, false, &mut sum);
+        let mut new = vec![];
+        for (t, (u, v, i, j)) in eg.into_iter().enumerate() {
+            let cuts: Vec<usize> = occ.iter().filter(|o| o.0 == t).map(|o| o.1).collect();
+            if cuts.is_empty() {
+                new.push((u, v, i, j));
+                continue;
+            }
+            let (k, j) = (cuts[0], j.to_usize().unwrap());
+            if k > i {
+                new.push((u.clone(), v.clone(), i, Integer::from(k - 1)));
+            }
+            if t == occ[0].0 {
+                for (su, sv, si, sj) in sum.drain(..) {
+                    if sv.is_zero() && sj.is_zero() {
+                        new.push((su, sv, si, sj));
+                        continue;
+                    }
+                    let (mut a, sj) = (si.to_usize().unwrap(), sj.to_usize().unwrap());
+                    while a <= sj {
+                        let b = sj.min(a.saturating_add(limit - 1));
+                        new.push((su.clone(), sv.clone(), Integer::from(a), Integer::from(b)));
+                        a = b + 1;
+                    }
+                }
+            }
+            if k < j {
+                new.push((u, v, Integer::from(k + 1), Integer::from(j)));
+            }
+        }
+        eg = new;
+    }
+    eg
+}
+
 fn calculate_raw_sum(u:&Integer, v:&Integer, i:&Integer, j:&Integer) -> (Integer, Integer) {
     let num = Integer::from(1).sub(i).add(j);
     let den = u.clone().sub(v).add(v.clone().mul(i)).mul(u.add(v.mul(j)).complete());
@@ -439,143 +500,238 @@ fn calculate_raw_sum(u:&Integer, v:&Integer, i:&Integer, j:&Integer) -> (Integer
     (num.div(&gcd), den.div(&gcd))
 }
 
+/// Replace every tuple of more than `limit` terms, in place, by the tuples of a split of its sum
 fn halve_symbolic_sums(a: &Vec<(Integer, Integer, Integer, Integer)>, limit: usize, greedy: bool)
     -> Vec<(Integer, Integer, Integer, Integer)>
 {
-    let mut stack = a.clone();
-    let mut ret = vec![] ;
+    let unit = |d: Integer| (Integer::from(1), d - 1u32, Integer::from(1), Integer::from(1));
+    // reversed, so that popping yields input order
+    let mut stack: Vec<_> = a.iter().rev().cloned().collect();
+    let mut ret = vec![];
     let limit = Integer::from(limit);
     let two = Integer::from(2);
-    while !stack.is_empty() {
-        let (u, v, i, j) = stack.pop().unwrap();
+    while let Some((u, v, i, j)) = stack.pop() {
         let term_count = j.clone().sub(&i).add(&Integer::from(1));
         if term_count.le(&limit) {
             ret.push((u, v, i, j));
-        } else {
-            let (a, b) = calculate_raw_sum(&u, &v, &i, &j);
-            if greedy {
-                // largest unit fraction 1/d <= a/b; remainder numerator is < a, so this terminates
-                let d = (b.clone() + &a - 1u32) / &a;
-                ret.push((Integer::from(1), d.clone() - 1u32, Integer::from(1), Integer::from(1)));
-                let num = a * &d - &b;
-                if !num.is_zero() {
-                    as_egyptian_fraction_symbolic(&num, &(b * &d), false, &mut stack);
-                }
-            } else if a.is_odd() {
-                let a1 = a.sub(&Integer::from(1)).div(&two);
-                let a2 = a1.clone().add(&Integer::from(1));
-                as_egyptian_fraction_symbolic(&a1, &b, false, &mut stack);
-                as_egyptian_fraction_symbolic(&a2, &b, false, &mut stack);
-            } else {
-                let a1 = a.div(&two).sub(&Integer::from(1));
-                let a2 = a1.clone().add(&two);
-                as_egyptian_fraction_symbolic(&a1, &b, false, &mut stack);
-                as_egyptian_fraction_symbolic(&a2, &b, false, &mut stack);
-            }
+            continue;
         }
+        let (a, b) = calculate_raw_sum(&u, &v, &i, &j);
+        let mut parts = vec![];
+        if greedy {
+            // largest unit fraction 1/d <= a/b; remainder numerator is < a, so this terminates
+            let d = (b.clone() + &a - 1u32) / &a;
+            parts.push(unit(d.clone()));
+            let num = a * &d - &b;
+            if !num.is_zero() {
+                as_egyptian_fraction_symbolic(&num, &(b * &d), false, &mut parts);
+            }
+        } else if a == 2u32 {
+            // halving 2/b would give 0/b + 2/b; b is odd, so split it into two unit fractions
+            let d = (b.clone() + 1u32) / &two;
+            parts.push(unit(d.clone()));
+            parts.push(unit(b * d));
+        } else {
+            let a1 = if a.is_odd() { (a.clone() - 1u32) / &two } else { a.clone() / &two - 1u32 };
+            let a2 = a - &a1;
+            as_egyptian_fraction_symbolic(&a1, &b, false, &mut parts);
+            as_egyptian_fraction_symbolic(&a2, &b, false, &mut parts);
+        }
+        stack.extend(parts.into_iter().rev());
     }
     ret
 }
-/// Pell equation solver: extract (q, p, norm) from Egypt tuples
-/// Tuples encode q_{2k-2}, q_{2k-1} as u, v parameters
-/// Returns: Vec<(q, p, norm)> where norm = p² - D·q²
-fn solve_pell(tuples: &[(Integer, Integer, Integer, Integer)], d: &Integer) -> Vec<(Integer, Integer, Integer)> {
-    let mut results = vec![];
-
-    // Extract integer part (a0) and q values from tuples
-    let mut a0 = Integer::from(0);
-    let mut qs: Vec<Integer> = vec![];
-
-    for (u, v, i, j) in tuples {
-        if v.is_zero() && i.is_zero() && j.is_zero() {
-            // Integer part tuple
-            a0 = u.clone();
-        } else {
-            // Fractional tuple: u = q_{2k-2}, v = q_{2k-1}
-            if qs.is_empty() || qs.last() != Some(u) {
-                qs.push(u.clone());
-            }
-            qs.push(v.clone());
-        }
-    }
-
-    if a0.is_zero() {
-        return results;
-    }
-
-    // Compute p values using CF recurrence:
-    // p_{-1} = 1, p_0 = a0
-    // p_n = a_n * p_{n-1} + p_{n-2}
-    // where a_n = (q_n - q_{n-2}) / q_{n-1}
-    let mut ps = vec![Integer::from(1), a0.clone()];
-
-    // First: q_0 = 1, p_0 = a0
-    let norm0 = a0.clone().square() - d;
-    results.push((Integer::from(1), a0.clone(), norm0));
-
-    for n in 1..qs.len() {
-        let a_n = if n == 1 {
-            qs[1].clone()
-        } else {
-            (qs[n].clone() - &qs[n - 2]) / &qs[n - 1]
-        };
-
-        let p_n = a_n * &ps[ps.len() - 1] + &ps[ps.len() - 2];
-        ps.push(p_n.clone());
-
-        let q = qs[n].clone();
-        let norm = p_n.clone().square() - d * q.clone().square();
-        results.push((q, p_n, norm));
-    }
-
-    results
+fn abs_bounds(e: &Enclosure) -> Option<(Rational, Rational)> {
+    let (lo, hi) = match e {
+        Enclosure::Exact(r) => (r.clone(), r.clone()),
+        Enclosure::Interval(lo, hi) => (lo.clone(), hi.clone()),
+        Enclosure::Quadratic(..) | Enclosure::MobiusE(..) | Enclosure::Unknown => return None,
+    };
+    Some(if lo >= 0 {
+        (lo, hi)
+    } else if hi <= 0 {
+        (-hi, -lo)
+    } else {
+        let top = if Rational::from(-&lo) > hi { -lo } else { hi };
+        (Rational::new(), top)
+    })
 }
 
-/// Check if RPN expression contains irrational/transcendental constants
-fn contains_irrational(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    let trimmed = lower.trim();
-    lower.contains("pi") ||
-    lower.contains(" e ") || lower.starts_with("e ") || lower.ends_with(" e") || trimmed == "e" ||
-    lower.contains("phi") || lower.contains("sqrt2") || lower.contains("gamma") ||
-    lower.contains("sqrt")  // sqrt of non-perfect square
-}
-
-/// Evaluate both RPN expressions as rationals and divide: (a/b) / (c/d) = ad / bc
-/// Returns (numerator, denominator, is_irrational)
-fn parse_rpn_auto(num_str: &str, den_str: &str, precision: u32) -> (Integer, Integer, bool) {
-    let is_irrational = contains_irrational(num_str) || contains_irrational(den_str);
-    let (num_a, den_a) = parse_rpn(num_str, precision);
-    let (num_b, den_b) = parse_rpn(den_str, precision);
-    let final_num = (num_a * &den_b).abs();
-    let final_den = (den_a * &num_b).abs();
-    if final_den.is_zero() {
+/// |numerator| / |denominator| of the two RPN expressions, as an exact value or an enclosure
+/// With `exact`, a quadratic quotient stays exact; otherwise it is enclosed at `precision`
+fn eval_input(num_str: &str, den_str: &str, precision: u32, exact: bool) -> Enclosure {
+    let (n, d) = (eval_rpn(num_str, precision), eval_rpn(den_str, precision));
+    if matches!(&d, Enclosure::Exact(r) if r.is_zero()) {
         eprintln!("Error: denominator evaluates to zero");
         std::process::exit(2);
     }
-    let gcd = final_num.clone().gcd(&final_den);
-    (final_num / &gcd, final_den / &gcd, is_irrational)
+    if exact {
+        if let Some(q) = exact_quotient_abs(&n, &d) {
+            return q;
+        }
+    }
+    let (n, d) = (enclose(n, precision), enclose(d, precision));
+    let (Some((nl, nh)), Some((dl, dh))) = (abs_bounds(&n), abs_bounds(&d)) else {
+        return Enclosure::Unknown;
+    };
+    if dl.is_zero() {
+        return Enclosure::Unknown;
+    }
+    let (lo, hi) = (nl / dh, nh / dl);
+    if lo == hi { Enclosure::Exact(lo) } else { Enclosure::Interval(lo, hi) }
 }
 
-/// Calculate the smallest denominator a raw tuple produces (for sorting)
-/// For (u, v, i, j): smallest denom = (u-v+v*i)*(u+v*i) when i=1
-fn tuple_min_denominator(u: &Integer, v: &Integer) -> Integer {
-    // First unit fraction: 1/(u*(u+v))
-    u.clone() * (u.clone() + v)
+/// Tuples of the CF prefix shared by every value in an enclosure
+#[derive(Clone, Debug)]
+struct Settled {
+    /// integer part, `complete` regular tuples, then possibly one partial tuple
+    tuples: Vec<(Integer, Integer, Integer, Integer)>,
+    complete: usize,
+    /// exact sum of `tuples` (a lower bound of the input)
+    value: Rational,
+    precision: u32,
 }
 
-/// Sort tuples by unit fraction size (large → small = small denominator first)
-fn sort_by_fraction_size(tuples: &mut Vec<(Integer, Integer, Integer, Integer)>) {
-    tuples.sort_by(|a, b| {
-        let denom_a = tuple_min_denominator(&a.0, &a.1);
-        let denom_b = tuple_min_denominator(&b.0, &b.1);
-        denom_a.cmp(&denom_b)  // smaller denominator = larger fraction = comes first
-    });
+/// Lockstep Euclid on both ends of [lo, hi]. A term is settled when both ends agree on it and
+/// neither ends there; the reals with a given CF prefix form an interval, so the whole enclosure
+/// shares it. The next term lies between the ends' values, so an even one still settles
+/// min(a_lo, a_hi) unit fractions of its tuple.
+fn settle(lo: &Rational, hi: &Rational, precision: u32, max_tuples: Option<usize>) -> Settled {
+    let (mut a, mut b) = lo.clone().into_numer_denom();
+    let (mut c, mut d) = hi.clone().into_numer_denom();
+    let mut cf: Vec<Integer> = vec![];
+    let partial = loop {
+        // --tuples N: stop once a_0..a_{2N} are settled
+        if max_tuples.is_some_and(|n| cf.len() > 2 * n) {
+            break Integer::new();
+        }
+        let (q1, r1) = a.div_rem_floor(b.clone());
+        let (q2, r2) = c.div_rem_floor(d.clone());
+        if q1 != q2 {
+            break q1.min(q2);
+        }
+        if r1.is_zero() || r2.is_zero() {
+            break q1;
+        }
+        cf.push(q1);
+        (a, b, c, d) = (b, r1, d, r2);
+    };
+    settled_from_cf(cf, partial, precision)
+}
+
+/// Tuples of a settled CF prefix a_0..a_{m-1}, plus a partial run of `partial` > 0 terms of a_m
+fn settled_from_cf(cf: Vec<Integer>, partial: Integer, precision: u32) -> Settled {
+    let mut tuples = vec![];
+    if let Some(a0) = cf.first() {
+        if *a0 > 0 {
+            tuples.push((a0.clone(), Integer::new(), Integer::new(), Integer::new()));
+        }
+    }
+    let m = cf.len();
+    let (mut hs, mut qs): (Vec<Integer>, Vec<Integer>) = (vec![], vec![]);
+    for i in 0..m {
+        let (h, q) = match i {
+            0 => (cf[0].clone(), Integer::from(1)),
+            1 => (Integer::from(&cf[1] * &hs[0]) + 1u32, cf[1].clone()),
+            _ => (Integer::from(&cf[i] * &hs[i - 1]) + &hs[i - 2], Integer::from(&cf[i] * &qs[i - 1]) + &qs[i - 2]),
+        };
+        hs.push(h);
+        qs.push(q);
+    }
+    let mut complete = 0;
+    for k in 1..=m / 2 {
+        if 2 * k < m {
+            tuples.push((qs[2 * k - 2].clone(), qs[2 * k - 1].clone(), Integer::from(1), cf[2 * k].clone()));
+            complete += 1;
+        }
+    }
+    // the tuples telescope to the last even convergent, or to a semiconvergent after a partial one
+    let value = if m == 0 {
+        Rational::new()
+    } else if m >= 2 && m % 2 == 0 && partial > 0 {
+        let h = Integer::from(&partial * &hs[m - 1]) + &hs[m - 2];
+        let q = Integer::from(&partial * &qs[m - 1]) + &qs[m - 2];
+        tuples.push((qs[m - 2].clone(), qs[m - 1].clone(), Integer::from(1), partial));
+        Rational::from((h, q))
+    } else {
+        let e = 2 * complete;
+        Rational::from((hs[e].clone(), qs[e].clone()))
+    };
+    Settled { tuples, complete, value, precision }
+}
+
+enum Input {
+    Rational(Integer, Integer),
+    Irrational(Settled),
+}
+
+const DEFAULT_TUPLES: usize = 32;
+
+/// N tuples unless only -p is given
+fn wanted_tuples(args: &Args) -> Option<usize> {
+    args.tuples.or(if args.precision.is_some() { None } else { Some(DEFAULT_TUPLES) })
+}
+
+/// Exact input; quadratic irrationals exactly; others by intervals: at -p alone, or doubling
+/// from 64 bits until N tuples settle, capped by -p or max(4096, 64·N)
+fn resolve_input(num_str: &str, den_str: &str, args: &Args) -> Input {
+    let n = wanted_tuples(args);
+    let cap = args.precision.unwrap_or_else(|| n.map_or(0, |n| n.saturating_mul(64).clamp(4096, u32::MAX as usize) as u32));
+    let mut prec = if n.is_some() { cap.min(64) } else { cap };
+    loop {
+        let s = match eval_input(num_str, den_str, prec, n.is_some()) {
+            Enclosure::Exact(r) => {
+                let (n, d) = r.into_numer_denom();
+                return Input::Rational(n, d);
+            }
+            Enclosure::Quadratic(a, b, d) => {
+                let cf = QuadraticCf::new(&a, &b, &d).take(2 * n.unwrap() + 1).collect();
+                return Input::Irrational(settled_from_cf(cf, Integer::new(), 0));
+            }
+            Enclosure::MobiusE(m) => {
+                let cf = MobiusCf::new(&m).take(2 * n.unwrap() + 1).collect();
+                return Input::Irrational(settled_from_cf(cf, Integer::new(), 0));
+            }
+            Enclosure::Interval(lo, hi) => settle(&lo, &hi, prec, n),
+            Enclosure::Unknown => Settled { tuples: vec![], complete: 0, value: Rational::new(), precision: prec },
+        };
+        match n {
+            Some(n) if s.complete < n && prec < cap => prec = cap.min(prec.saturating_mul(2)),
+            _ => return Input::Irrational(s),
+        }
+    }
+}
+
+/// Warn when fewer tuples settled than asked for; true if so
+fn warn_unsettled(s: &Settled, args: &Args) -> bool {
+    let wanted = wanted_tuples(args).unwrap_or(1);
+    if s.complete >= wanted {
+        return false;
+    }
+    eprintln!("# only {} of {} tuples settled at {} bits (raise -p; the value may be rational)", s.complete, wanted, s.precision);
+    true
 }
 
 /// Decimal conversion is superlinear and dominates large outputs; hex is linear
 fn fmt_int(i: &Integer, hex: bool) -> String {
     if hex { format!("{:x}", i) } else { i.to_string() }
+}
+
+/// A closed stdout (e.g. `egypt ... | head`) ends the run quietly instead of panicking
+trait OrExit {
+    fn or_exit(self);
+}
+
+impl OrExit for io::Result<()> {
+    fn or_exit(self) {
+        if let Err(e) = self {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    }
 }
 
 fn stdout_writer() -> BufWriter<StdoutLock<'static>> {
@@ -591,20 +747,25 @@ fn main() {
             if let Ok(line) = line {
                 let num_den = line.split("\t").take(2).collect::<Vec<&str>>();
                 if num_den.len() < 2 {
-                    writeln!(out, "expecting tab delimited numerator and denominator").unwrap();
+                    writeln!(out, "expecting tab delimited numerator and denominator").or_exit();
                     continue;
                 }
 
-                let (num, den, is_irrational) = parse_rpn_auto(num_den[0], num_den[1], args.precision);
-                let fractions = if is_irrational {
-                    as_egyptian_fraction_irrational(&num, &den, &args)
-                } else {
-                    as_egyptian_fraction(&num, &den, &args)
+                let (num, den, fractions) = match resolve_input(num_den[0], num_den[1], &args) {
+                    Input::Rational(num, den) => {
+                        let f = as_egyptian_fraction(&num, &den, &args);
+                        (num, den, f)
+                    }
+                    Input::Irrational(s) => {
+                        warn_unsettled(&s, &args);
+                        let (num, den) = s.value.clone().into_numer_denom();
+                        (num, den, as_egyptian_fraction_irrational(&s, &args))
+                    }
                 };
                 if !args.silent {
                     let hex = args.hex;
                     let mut gt0 = false;
-                    write!(out, "{}\t{}\t", fmt_int(&num, hex), fmt_int(&den, hex)).unwrap();
+                    write!(out, "{}\t{}\t", fmt_int(&num, hex), fmt_int(&den, hex)).or_exit();
                     for (i, (a, b, c, d)) in fractions.iter().enumerate() {
                         let is_natural = (args.raw && b.is_zero() && c.is_zero() && d.is_zero())
                             || (!args.raw && *b == Integer::from(1));
@@ -614,25 +775,23 @@ fn main() {
                             fmt_int(b, hex)
                         };
                         if i == 0 && is_natural {
-                            write!(out, "{}\t", fmt_int(a, hex)).unwrap();
+                            write!(out, "{}\t", fmt_int(a, hex)).or_exit();
                             gt0 = true;
                         } else if i == 0 {
-                            write!(out, "0\t{}", term).unwrap();
+                            write!(out, "0\t{}", term).or_exit();
                         } else if i == 1 && gt0 {
-                            write!(out, "{}", term).unwrap();
+                            write!(out, "{}", term).or_exit();
                         } else {
-                            write!(out, " {}", term).unwrap();
+                            write!(out, " {}", term).or_exit();
                         }
                     }
-                    writeln!(out).unwrap();
+                    writeln!(out).or_exit();
                 }
                 // one line per input, so a coprocess feeding stdin sees each answer at once
-                out.flush().unwrap();
+                out.flush().or_exit();
             }
         }
     } else {
-        let (num, den, is_irrational) = parse_rpn_auto(&args.numerator, &args.denominator, args.precision);
-
         // Pell mode: extract D from "D sqrt" pattern
         if args.pell {
             // Parse D from numerator (expecting "D sqrt" RPN)
@@ -642,59 +801,51 @@ fn main() {
                 std::process::exit(2);
             }
             let d = d.unwrap();
-
-            // Get raw tuples (always use raw mode internally for Pell)
-            let mut res = vec![];
-            as_egyptian_fraction_symbolic_for_irrational(&num, &den, args.reverse, &mut res);
-            sort_by_fraction_size(&mut res);
-
-            // Solve Pell equation
-            let pell_results = solve_pell(&res, &d);
+            if d < 2 || d.is_perfect_square() {
+                eprintln!("Error: --pell needs D > 1 that is not a perfect square");
+                std::process::exit(2);
+            }
+            // exact CF of √D, no precision involved
+            let pell_results = pell_rows(&d);
 
             if !args.silent {
-                println!("q\tp\tnorm");
-                let mut found_fundamental = false;
+                let mut out = io::stdout().lock();
+                writeln!(out, "q\tp\tnorm").or_exit();
                 let mut found_quasi = false;
-
                 for (q, p, norm) in pell_results {
-                    println!("{}\t{}\t{}", fmt_int(&q, args.hex), fmt_int(&p, args.hex), fmt_int(&norm, args.hex));
-
-                    if !found_quasi && norm == Integer::from(-1) {
+                    writeln!(out, "{}\t{}\t{}", fmt_int(&q, args.hex), fmt_int(&p, args.hex), fmt_int(&norm, args.hex)).or_exit();
+                    if !found_quasi && norm == -1 {
                         eprintln!("# Quasi-solution (norm=-1): p={}, q={}", p, q);
                         found_quasi = true;
                     }
-                    if !found_fundamental && norm == Integer::from(1) {
+                    if norm == 1 {
                         eprintln!("# Fundamental solution (norm=1): p={}, q={}", p, q);
-                        found_fundamental = true;
-                        break;
                     }
-                }
-
-                if !found_fundamental {
-                    if found_quasi {
-                        eprintln!("# No fundamental solution, but quasi-solution exists");
-                    } else {
-                        eprintln!("# No Pell solution found (increase -p precision)");
-                    }
-                    std::process::exit(1);
                 }
             }
         } else {
-            let fractions = if is_irrational {
-                as_egyptian_fraction_irrational(&num, &den, &args)
-            } else {
-                as_egyptian_fraction(&num, &den, &args)
+            let input = resolve_input(&args.numerator, &args.denominator, &args);
+            let mut short = false;
+            let fractions = match &input {
+                Input::Rational(num, den) => as_egyptian_fraction(num, den, &args),
+                Input::Irrational(s) => {
+                    short = warn_unsettled(s, &args);
+                    as_egyptian_fraction_irrational(s, &args)
+                }
             };
             if !args.silent {
                 let (hex, mut out) = (args.hex, stdout_writer());
                 for (a, b, c, d) in fractions.iter() {
                     if args.raw {
-                        writeln!(out, "{}\t{}\t{}\t{}", fmt_int(a, hex), fmt_int(b, hex), fmt_int(c, hex), fmt_int(d, hex)).unwrap();
+                        writeln!(out, "{}\t{}\t{}\t{}", fmt_int(a, hex), fmt_int(b, hex), fmt_int(c, hex), fmt_int(d, hex)).or_exit();
                     } else {
-                        writeln!(out, "{}\t{}", fmt_int(a, hex), fmt_int(b, hex)).unwrap();
+                        writeln!(out, "{}\t{}", fmt_int(a, hex), fmt_int(b, hex)).or_exit();
                     }
                 }
-                out.flush().unwrap();
+                out.flush().or_exit();
+            }
+            if short {
+                std::process::exit(1);
             }
         }
     }
@@ -721,11 +872,15 @@ mod tests {
     /// Expansion must sum exactly to the input and use each unit fraction once
     fn check(cli: &[&str]) {
         let args = Args::parse_from(std::iter::once("egypt").chain(cli.iter().copied()));
-        let (num, den, irrational) = parse_rpn_auto(&args.numerator, &args.denominator, args.precision);
-        let fractions = if irrational {
-            as_egyptian_fraction_irrational(&num, &den, &args)
-        } else {
-            as_egyptian_fraction(&num, &den, &args)
+        let (num, den, fractions) = match resolve_input(&args.numerator, &args.denominator, &args) {
+            Input::Rational(num, den) => {
+                let f = as_egyptian_fraction(&num, &den, &args);
+                (num, den, f)
+            }
+            Input::Irrational(s) => {
+                let (num, den) = s.value.clone().into_numer_denom();
+                (num, den, as_egyptian_fraction_irrational(&s, &args))
+            }
         };
         let mut sum = Rational::new();
         let mut seen = HashSet::new();
@@ -748,7 +903,7 @@ mod tests {
         ];
         let modes: [&[&str]; 5] = [&[], &["-g"], &["-m"], &["-m", "-r"], &["--descent"]];
         for (a, b) in inputs {
-            for limit in ["2", "8"] {
+            for limit in ["1", "2", "8"] {
                 for mode in modes {
                     let mut cli = vec!["-l", limit, a, b];
                     cli.extend_from_slice(mode);
@@ -759,11 +914,62 @@ mod tests {
     }
 
     #[test]
+    fn raw_bisect_expands_to_unit_output() {
+        let inputs = [
+            ("1111 p", "2222 p"), ("7", "19"), ("2023", "2024"), ("999999", "1000000"), ("58", "3511471"),
+            ("5", "3"), ("2 107 ^ 1 -", "2 127 ^ 1 -"), ("24285564808518", "223702468834263"),
+        ];
+        for (a, b) in inputs {
+            for limit in ["1", "2", "3", "8"] {
+                for greedy in [false, true] {
+                    let mut cli = vec!["-l", limit, a, b];
+                    if greedy { cli.push("-g"); }
+                    let parse = |c: &[&str]| Args::parse_from(std::iter::once("egypt").chain(c.iter().copied()));
+                    let args = parse(&cli);
+                    let Input::Rational(num, den) = resolve_input(a, b, &args) else { panic!("{:?}", cli) };
+                    let units = as_egyptian_fraction(&num, &den, &args);
+                    cli.extend(["--raw", "--bisect"]);
+                    let raw = as_egyptian_fraction(&num, &den, &parse(&cli));
+                    let lim = limit.parse::<usize>().unwrap();
+                    assert!(raw.iter().all(|t| t.2 == 0 || t.3.clone() - &t.2 < lim), "{:?}", cli);
+                    let mut got = expand(&raw);
+                    got.sort_by(|x, y| x.1.cmp(&y.1));
+                    assert_eq!(got, units, "{:?}", cli);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bisect_at_limit_one_gives_single_term_tuples() {
+        for (a, b) in [("7", "19"), ("2023", "2024"), ("58", "3511471"), ("5", "3"), ("49 sqrt", "11")] {
+            for greedy in [false, true] {
+                let mut cli = vec!["--raw", "--bisect", "-l", "1", a, b];
+                if greedy { cli.push("-g"); }
+                let args = Args::parse_from(std::iter::once("egypt").chain(cli.iter().copied()));
+                let Input::Rational(num, den) = resolve_input(&args.numerator, &args.denominator, &args)
+                    else { panic!("{:?}", cli) };
+                let mut sum = Rational::new();
+                for (u, v, i, j) in as_egyptian_fraction(&num, &den, &args) {
+                    if v.is_zero() && j.is_zero() {
+                        sum += u;
+                    } else {
+                        assert!(i == 1 && j == 1, "({u}, {v}, {i}, {j}) in {:?}", cli);
+                        let (n, d) = calculate_raw_sum(&u, &v, &i, &j);
+                        sum += Rational::from((n, d));
+                    }
+                }
+                assert_eq!(sum, Rational::from((num, den)), "{:?}", cli);
+            }
+        }
+        assert!(Args::try_parse_from(["egypt", "-l", "0", "1", "2"]).is_err());
+    }
+
+    #[test]
     fn big_literals_parse_exactly() {
-        let (n, d, irrational) = parse_rpn_auto(
-            "162259276829213363391578010288127", "170141183460469231731687303715884105727", 64);
-        assert_eq!(n, Integer::from(2u32).pow(107u32) - 1u32);
-        assert_eq!(d, Integer::from(2u32).pow(127u32) - 1u32);
-        assert!(!irrational);
+        let e = eval_input("162259276829213363391578010288127", "170141183460469231731687303715884105727", 64, true);
+        let Enclosure::Exact(r) = e else { panic!("{:?}", e) };
+        assert_eq!(*r.numer(), Integer::from(2u32).pow(107u32) - 1u32);
+        assert_eq!(*r.denom(), Integer::from(2u32).pow(127u32) - 1u32);
     }
 }
